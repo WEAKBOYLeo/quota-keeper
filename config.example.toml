@@ -1,0 +1,58 @@
+# quota-keeper configuration file
+# Default location: ~/.config/quota-keeper/config.toml
+
+[general]
+# Polling interval used by `quota-keeper watch` and `quota-keeper schedule install`.
+interval_minutes = 5
+
+# Minimum seconds between successful warm-up triggers for the same provider/pool.
+# Prevents repeated triggers while server-side quota caches or rounded percentages settle.
+cooldown_seconds = 900
+
+# Exponential backoff bounds when a warm-up command fails.
+failure_backoff_base_seconds = 300
+failure_backoff_max_seconds = 3600
+
+# A window is treated as "full" when remaining_fraction >= this threshold.
+full_remaining_threshold = 0.999
+
+# Tolerance (seconds) when comparing reset countdown against full window duration.
+# E.g. 5h (18000s) window with 60s tolerance treats >= 17940s remaining as full/rolling.
+full_window_tolerance_seconds = 60
+full_weekly_tolerance_seconds = 300
+
+# Minimal prompt sent when a full/unstarted window needs to start its reset clock.
+warmup_prompt = "Reply with OK only."
+
+# Optional log file path; empty defaults to ~/.local/state/quota-keeper/quota-keeper.log
+log_file = ""
+
+[codex]
+enabled = true
+# Optional explicit path to `codex`; empty enables auto-discovery.
+binary = ""
+query_timeout_seconds = 20
+warmup_enabled = true
+warmup_timeout_seconds = 90
+# Optional model slug (e.g., "gpt-5.6-luna"); empty uses Codex default.
+model = ""
+# Rate-limit buckets to track (use ["*"] to track all returned limit IDs).
+limit_ids = ["codex"]
+extra_exec_args = []
+
+[antigravity]
+enabled = true
+# Optional explicit path to `agy`; empty enables auto-discovery.
+binary = ""
+query_timeout_seconds = 20
+warmup_enabled = true
+warmup_timeout_seconds = 90
+# Clean up the temporary warm-up conversation afterwards via `agy conversations clean`.
+cleanup_conversation = true
+# Quota pools to monitor and warm up.
+pools = ["gemini", "3p"]
+
+[antigravity.pool_models]
+# Optional explicit model slugs per pool; empty auto-picks the lightest available model.
+gemini = ""
+3p = ""

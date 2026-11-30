@@ -1,0 +1,50 @@
+[build-system]
+requires = ["hatchling>=1.24"]
+build-backend = "hatchling.build"
+
+[project]
+name = "quota-keeper"
+version = "0.1.0"
+description = "Monitor 5-hour and weekly quotas for Antigravity and Codex CLIs and automatically start idle reset timers."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.11"
+authors = [
+    { name = "quota-keeper contributors" },
+]
+keywords = ["antigravity", "codex", "cli", "quota", "rate-limit", "automation"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Utilities",
+]
+dependencies = []
+
+[project.scripts]
+quota-keeper = "quota_keeper.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/quota_keeper"]
+
+[tool.hatch.build.targets.sdist]
+include = [
+    "/src",
+    "/tests",
+    "/README.md",
+    "/README.zh-CN.md",
+    "/CLAUDE.md",
+    "/LICENSE",
+    "/config.example.toml",
+    "/install.sh",
+    "/uninstall.sh",
+    "/pyproject.toml",
+]
