@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import fcntl
 import json
 import os
@@ -9,7 +10,12 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+from quota_keeper.config import WINDOW_SECONDS
 from quota_keeper.models import WarmupResult
+
+TOKEN_LIMITS = {"5h": 50_000, "weekly": 100_000}
+# A request without a final measurement holds the entire weekly budget.
+UNKNOWN_REQUEST_TOKENS = TOKEN_LIMITS["weekly"]
 
 
 class RunLock:
@@ -55,25 +61,33 @@ class StateStore:
 
     @staticmethod
     def empty_state() -> dict[str, Any]:
-        return {"version": 1, "pools": {}, "windows": {}}
+        return {"version": 1, "pools": {}, "windows": {}, "token_usage": []}
 
-    def load(self) -> dict[str, Any]:
-        if not self.state_path.exists():
-            return self.empty_state()
+    def load(self, *, strict: bool = False) -> dict[str, Any]:
         try:
-            raw = self.state_path.read_text(encoding="utf-8")
-            data = json.loads(raw)
-        except (OSError, json.JSONDecodeError):
+            data = json.loads(self.state_path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict) or data.get("version", 1) != 1:
+                raise ValueError("unsupported state format")
+            entries = data.get("token_usage", [])
+            if not isinstance(entries, list) or any(
+                not isinstance(entry, dict)
+                or type(entry.get("tokens")) is not int or entry["tokens"] <= 0
+                or type(entry.get("timestamp")) is not int or entry["timestamp"] <= 0
+                for entry in entries
+            ):
+                raise ValueError("invalid token usage ledger")
+            for key in ("pools", "windows"):
+                values = data.setdefault(key, {})
+                if not isinstance(values, dict) or any(not isinstance(v, dict) for v in values.values()):
+                    raise ValueError(f"invalid {key} state")
+            data["token_usage"] = entries
+            return data
+        except FileNotFoundError:
             return self.empty_state()
-        if not isinstance(data, dict):
+        except (OSError, ValueError) as exc:
+            if strict:
+                raise ValueError(f"Cannot read warm-up state {self.state_path}: {exc}") from exc
             return self.empty_state()
-        pools = data.get("pools")
-        windows = data.get("windows")
-        return {
-            "version": int(data.get("version", 1)),
-            "pools": dict(pools) if isinstance(pools, dict) else {},
-            "windows": dict(windows) if isinstance(windows, dict) else {},
-        }
 
     def save(self, state: dict[str, Any]) -> None:
         self.state_path.parent.mkdir(parents=True, exist_ok=True)
@@ -92,12 +106,30 @@ class StateStore:
                 os.fsync(f.fileno())
             os.chmod(tmp_name, 0o600)
             os.replace(tmp_name, self.state_path)
+            dir_fd = os.open(self.state_path.parent, os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            except OSError as exc:
+                if exc.errno not in {errno.EINVAL, errno.ENOTSUP}:
+                    raise
+            finally:
+                os.close(dir_fd)
         except Exception:
             try:
                 os.unlink(tmp_name)
             except OSError:
                 pass
             raise
+
+
+def check_token_budget(entries: list[dict[str, int]], now: int, needed: int = 0) -> str | None:
+    """Check local aggregate spend over both rolling periods."""
+    for name, limit in TOKEN_LIMITS.items():
+        cutoff = now - WINDOW_SECONDS[name]
+        spent = sum(entry["tokens"] for entry in entries if entry["timestamp"] > cutoff)
+        if spent + needed > limit:
+            return f"{name} token budget ({spent:,} used + {needed:,} requested / {limit:,})"
+    return None
 
 
 def check_throttle(
@@ -111,7 +143,8 @@ def check_throttle(
     failures = int(pool_state.get("consecutive_failures") or 0)
     last_failure_at = pool_state.get("last_failure_at")
     if failures > 0 and last_failure_at is not None:
-        delay = min(failure_backoff_max, failure_backoff_base * (2 ** (failures - 1)))
+        exponent = min(failures - 1, failure_backoff_max.bit_length())
+        delay = min(failure_backoff_max, failure_backoff_base * (2 ** exponent))
         elapsed = now - int(last_failure_at)
         if elapsed < delay:
             return f"backoff ({delay - elapsed}s remaining)"

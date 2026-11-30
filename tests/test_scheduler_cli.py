@@ -7,7 +7,7 @@ import json
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -19,6 +19,31 @@ from quota_keeper.scheduler import render_cron_line, render_launchd_plist, rende
 
 
 class SchedulerAndCliTests(unittest.TestCase):
+    def test_single_provider_init_and_offline_config(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "my config.toml"
+            opts = ["--config", str(path)]
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(cli.main([*opts, "init", "--provider", "antigravity"]), 0)
+            content = path.read_text(encoding="utf-8")
+            self.assertIn("[codex]\nenabled = false", content)
+
+            with redirect_stderr(io.StringIO()):
+                self.assertEqual(cli.main([*opts, "init", "--provider", "codex"]), 1)
+            self.assertEqual(path.read_text(encoding="utf-8"), content)
+
+            path.write_text(content.replace("[codex.warmup_windows]\n5h = true", "[codex.warmup_windows]\n5h = false"))
+            output = io.StringIO()
+            with mock.patch("quota_keeper.cli.QuotaRunner") as runner, redirect_stdout(output):
+                self.assertEqual(cli.main(["config", *opts, "--json"]), 0)
+            runner.assert_not_called()
+            cfg = json.loads(output.getvalue())
+            self.assertFalse(cfg["allow_unbounded_warmups"])
+            self.assertEqual(cfg["token_limits"], {"5h": 50_000, "weekly": 100_000})
+            self.assertEqual([pool["provider_enabled"] for pool in cfg["pools"]], [False, True, True])
+            self.assertEqual(cfg["pools"][0]["warmup_windows"], {"5h": False, "weekly": True})
+            self.assertEqual(cfg["pools"][2]["target_output_tokens"], 1_000)
+
     def test_scheduler_templates(self) -> None:
         svc, tmr = render_systemd_units(["%h/.local/bin/quota-keeper"], 5)
         self.assertIn("Type=oneshot", svc)

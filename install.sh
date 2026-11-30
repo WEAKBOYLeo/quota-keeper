@@ -96,8 +96,11 @@ fi
 
 echo ""
 echo "Next steps:"
-echo "  1. Run 'quota-keeper doctor' to verify codex and agy binaries & login status."
-echo "  2. Run 'quota-keeper status' to check current quotas."
+echo "  1. Run 'quota-keeper init' if you don't have a config yet."
+echo "     For a single provider, add '--provider codex' or '--provider antigravity'."
+echo "  2. Run 'quota-keeper config' to see the config path and warm-up settings."
+echo "  3. Run 'quota-keeper status' to check quotas or 'quota-keeper check --dry-run' to preview warm-ups."
+echo "     By default, quota checks run in strict mode and send no warm-up requests."
 if [[ "$WITH_SCHEDULE" == "false" ]]; then
-  echo "  3. Run 'quota-keeper schedule install' to enable the 5-minute background timer."
+  echo "  4. Run 'quota-keeper schedule install' to enable the background timer."
 fi

@@ -17,20 +17,16 @@ import tempfile
 import termios
 import time
 from datetime import datetime, timezone
+from math import isfinite
 from pathlib import Path
 from typing import Any
 
-from quota_keeper.config import AntigravityConfig, find_binary
+from quota_keeper.config import WINDOW_SECONDS, AntigravityConfig, find_binary
 from quota_keeper.models import PoolQuota, ProviderReport, WarmupResult, WindowStatus
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
 _MODEL_LINE_RE = re.compile(r"^([a-z0-9][a-z0-9._-]+)(?:\t|\s{2,})\S")
 _SENSITIVE_KEYS = frozenset({"email", "accountid", "account_id", "token", "access_token", "refresh_token"})
-
-_WINDOW_DURATION_MAP: dict[str, int] = {
-    "5h": 18000,
-    "weekly": 604800,
-}
 
 _GEMINI_MODEL_PREFERENCES = (
     re.compile(r"^gemini-.*flash.*-low$"),
@@ -44,7 +40,7 @@ _THIRD_PARTY_MODEL_PREFERENCES = (
     re.compile(r"^claude-sonnet-.*-low$"),
     re.compile(r"^claude-.*-low$"),
     re.compile(r"^gpt-oss-"),
-    re.compile(r"^(?!gemini-|orchestrator)[a-z0-9]"),
+    re.compile(r"^(?:claude-|gpt-)"),
 )
 
 
@@ -65,8 +61,8 @@ def _redact(obj: Any) -> Any:
 
 def _parse_window_seconds(label: str) -> int:
     lower = label.lower()
-    if lower in _WINDOW_DURATION_MAP:
-        return _WINDOW_DURATION_MAP[lower]
+    if lower in WINDOW_SECONDS:
+        return WINDOW_SECONDS[lower]
     m = re.match(r"^(\d+)([hdm])$", lower)
     if m:
         num = int(m.group(1))
@@ -77,19 +73,18 @@ def _parse_window_seconds(label: str) -> int:
             return num * 86400
         if unit == "m":
             return num * 60
-    return 18000
+    return 0
 
 
 def _parse_iso_epoch(raw_time: Any) -> int | None:
-    if not raw_time or not isinstance(raw_time, str):
+    if raw_time in (None, ""):
         return None
+    if not isinstance(raw_time, str):
+        raise ValueError("Antigravity quota returned an invalid reset_time")
     normalized = raw_time.strip()
     if normalized.endswith("Z"):
         normalized = normalized[:-1] + "+00:00"
-    try:
-        dt = datetime.fromisoformat(normalized)
-    except ValueError:
-        return None
+    dt = datetime.fromisoformat(normalized)
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
     epoch = int(dt.timestamp())
@@ -118,20 +113,27 @@ def parse_statusline_payload(
             pool_name, window_label = bucket_id, "default"
 
         window_seconds = _parse_window_seconds(window_label)
-        if "remaining_fraction" in entry and entry["remaining_fraction"] is not None:
-            remaining_fraction = max(0.0, min(1.0, float(entry["remaining_fraction"])))
-        elif "remaining_amount" in entry and entry["remaining_amount"] is not None:
-            remaining_fraction = 1.0 if float(entry["remaining_amount"]) > 0 else 0.0
-        else:
-            remaining_fraction = 1.0
+        raw_fraction = entry.get("remaining_fraction")
+        remaining_fraction = float(raw_fraction) if type(raw_fraction) in (int, float) else None
+        if remaining_fraction is not None and not 0 <= remaining_fraction <= 1:
+            remaining_fraction = None
+        raw_amount = entry.get("remaining_amount")
+        remaining_amount = float(raw_amount) if type(raw_amount) in (int, float) else None
+        if remaining_amount is not None and (not isfinite(remaining_amount) or remaining_amount < 0):
+            remaining_amount = None
 
-        used_percent = round((1.0 - remaining_fraction) * 100.0, 2)
+        used_percent = (
+            round((1.0 - remaining_fraction) * 100.0, 2)
+            if remaining_fraction is not None else None
+        )
         resets_at = _parse_iso_epoch(entry.get("reset_time"))
         raw_reset_in = entry.get("reset_in_seconds")
-        if raw_reset_in is not None:
-            reset_in_seconds = int(raw_reset_in)
-        elif resets_at is not None and resets_at > 0:
+        if resets_at is not None and resets_at > 0:
             reset_in_seconds = resets_at - now
+        elif raw_reset_in is not None:
+            reset_in_seconds = int(raw_reset_in)
+            if reset_in_seconds > 0:
+                resets_at = now + reset_in_seconds
         else:
             reset_in_seconds = None
 
@@ -144,6 +146,7 @@ def parse_statusline_payload(
                 resets_at=resets_at,
                 reset_in_seconds=reset_in_seconds,
                 disabled=bool(entry.get("disabled", False)),
+                remaining_amount=remaining_amount,
             )
         )
 
@@ -153,7 +156,7 @@ def parse_statusline_payload(
     if "*" in configured_pools or not configured_pools:
         pool_names = list(grouped.keys())
     else:
-        pool_names = [p for p in configured_pools if p in grouped]
+        pool_names = [p for p in dict.fromkeys(configured_pools) if p in grouped]
 
     if not pool_names:
         available = ", ".join(sorted(grouped.keys()))
@@ -194,6 +197,10 @@ def select_model_for_pool(
     """Resolve the model slug to use for warming up `pool`."""
     explicit = configured_pool_models.get(pool, "").strip()
     if explicit:
+        if (pool == "gemini" and not explicit.startswith("gemini-")) or (
+            pool == "3p" and explicit.startswith(("gemini-", "orchestrator"))
+        ):
+            raise RuntimeError(f"Configured model {explicit!r} does not match quota pool {pool!r}.")
         return explicit
 
     if pool == "gemini":
@@ -374,6 +381,7 @@ class AntigravityProvider:
 
         try:
             payload = self._capture_statusline_payload(binary)
+            checked_at = int(time.time()) if now is None else now
             pools = parse_statusline_payload(payload, checked_at, self.config.pools)
             return ProviderReport(
                 provider=self.name,
@@ -414,10 +422,7 @@ class AntigravityProvider:
         raise RuntimeError(f"Failed to list Antigravity models: {clean[-240:] or proc.returncode}")
 
     def resolve_model(self, pool: str) -> str:
-        explicit = self.config.pool_models.get(pool, "").strip()
-        if explicit:
-            return explicit
-        models = self.list_models()
+        models = [] if self.config.pool_models.get(pool, "").strip() else self.list_models()
         return select_model_for_pool(pool, models, self.config.pool_models)
 
     def _cleanup_conversation(self, binary: str, conversation_id: str) -> str | None:
@@ -468,6 +473,8 @@ class AntigravityProvider:
                     "--output-format",
                     "json",
                     "--disable-slash-commands",
+                    "--settings",
+                    '{"useG1Credits":false,"toolPermission":"strict"}',
                     "--print-timeout",
                     f"{self.config.warmup_timeout_seconds}s",
                     "--model",
@@ -494,7 +501,7 @@ class AntigravityProvider:
             return WarmupResult(
                 provider=self.name,
                 pool=pool,
-                triggered=True,
+                triggered=False,
                 ok=False,
                 model=model,
                 duration_seconds=round(time.monotonic() - t0, 2),
@@ -503,8 +510,10 @@ class AntigravityProvider:
 
         duration = round(time.monotonic() - t0, 2)
         parsed = _parse_headless_json(proc.stdout)
-        if proc.returncode == 0 and (parsed is None or parsed.get("status") == "SUCCESS"):
-            conv_id = str(parsed.get("conversation_id") or "") if parsed else ""
+        finished_reason = parsed.get("finished_reason") if parsed else None
+        ended_early = finished_reason in ("print_timeout", "interrupted", "error")
+        if proc.returncode == 0 and parsed and parsed.get("status") == "SUCCESS" and not ended_early:
+            conv_id = str(parsed.get("conversation_id") or "")
             notes = ["agy -p completed"]
             if conv_id and self.config.cleanup_conversation:
                 warn = self._cleanup_conversation(binary, conv_id)
@@ -520,14 +529,14 @@ class AntigravityProvider:
                 model=model,
                 duration_seconds=duration,
                 detail="; ".join(notes),
+                tokens_used=_headless_tokens(parsed),
             )
 
         err = ""
-        if parsed and parsed.get("error"):
-            err = str(parsed["error"])
+        if parsed and (parsed.get("error") or parsed.get("finished_reason")):
+            err = str(parsed.get("error") or parsed["finished_reason"])
         else:
-            tail = (proc.stderr or proc.stdout).strip()
-            err = f"agy -p failed (exit {proc.returncode}): {tail[-300:]}" if tail else f"agy -p failed (exit {proc.returncode})"
+            err = f"agy -p did not return a successful JSON result (exit {proc.returncode})"
         return WarmupResult(
             provider=self.name,
             pool=pool,
@@ -537,6 +546,19 @@ class AntigravityProvider:
             duration_seconds=duration,
             error=err,
         )
+
+
+def _headless_tokens(parsed: dict[str, Any] | None) -> int | None:
+    usage = parsed.get("usage") if parsed else None
+    if not isinstance(usage, dict):
+        return None
+    counts = [usage.get(k) for k in ("total_tokens", "input_tokens", "output_tokens")]
+    counts += [usage.get(k, 0) for k in ("thinking_tokens", "cache_read_tokens")]
+    if any(type(count) is not int or count < 0 for count in counts):
+        return None
+    total, input_tokens, output_tokens, thinking, cached = counts
+    # Headless totals exclude cache reads and thinking tokens.
+    return max(total, input_tokens + output_tokens) + cached + thinking or None
 
 
 def _parse_headless_json(stdout: str) -> dict[str, Any] | None:

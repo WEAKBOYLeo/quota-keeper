@@ -6,10 +6,14 @@ import os
 import shutil
 import tomllib
 from dataclasses import dataclass, field
+from math import isfinite
 from pathlib import Path
 from typing import Any
 
-DEFAULT_CONFIG_TOML = """\
+ANTIGRAVITY_OUTPUT_TOKENS = {"low": 1_000, "medium": 5_000, "high": 20_000}
+WINDOW_SECONDS = {"5h": 18_000, "weekly": 604_800}
+
+_CONFIG_TEMPLATE = """\
 # quota-keeper configuration file
 # Default location: ~/.config/quota-keeper/config.toml
 
@@ -36,11 +40,15 @@ full_weekly_tolerance_seconds = 300
 # Minimal prompt sent when a full/unstarted window needs to start its reset clock.
 warmup_prompt = "Reply with OK only."
 
+# The current provider CLIs cannot cap total tokens before generation.
+# Enable only if you accept per-request overrun risk with local budget accounting.
+allow_unbounded_warmups = false
+
 # Optional log file path; empty defaults to ~/.local/state/quota-keeper/quota-keeper.log
 log_file = ""
 
 [codex]
-enabled = true
+enabled = {codex_enabled}
 # Optional explicit path to `codex`; empty enables auto-discovery.
 binary = ""
 query_timeout_seconds = 20
@@ -52,13 +60,17 @@ model = ""
 limit_ids = ["codex"]
 extra_exec_args = []
 
+[codex.warmup_windows]
+5h = true
+weekly = true
+
 [antigravity]
-enabled = true
+enabled = {antigravity_enabled}
 # Optional explicit path to `agy`; empty enables auto-discovery.
 binary = ""
 query_timeout_seconds = 20
 warmup_enabled = true
-warmup_timeout_seconds = 90
+warmup_timeout_seconds = 600
 # Clean up the temporary warm-up conversation afterwards via `agy conversations clean`.
 cleanup_conversation = true
 # Quota pools to monitor and warm up.
@@ -68,7 +80,21 @@ pools = ["gemini", "3p"]
 # Optional explicit model slugs per pool; empty auto-picks the lightest available model.
 gemini = ""
 3p = ""
+
+[antigravity.warmup_windows.gemini]
+5h = true
+weekly = true
+
+[antigravity.warmup_windows.3p]
+5h = true
+weekly = true
+
+[antigravity.warmup_tiers]
+# low = 1,000, medium = 5,000, high = 20,000 target output tokens.
+gemini = "low"
+3p = "low"
 """
+DEFAULT_CONFIG_TOML = _CONFIG_TEMPLATE.format(codex_enabled="true", antigravity_enabled="true")
 
 
 @dataclass
@@ -81,6 +107,7 @@ class GeneralConfig:
     full_window_tolerance_seconds: int = 60
     full_weekly_tolerance_seconds: int = 300
     warmup_prompt: str = "Reply with OK only."
+    allow_unbounded_warmups: bool = False
     log_file: str = ""
 
 
@@ -94,6 +121,7 @@ class CodexConfig:
     model: str = ""
     limit_ids: list[str] = field(default_factory=lambda: ["codex"])
     extra_exec_args: list[str] = field(default_factory=list)
+    warmup_windows: dict[str, bool] = field(default_factory=dict)
 
 
 @dataclass
@@ -102,12 +130,14 @@ class AntigravityConfig:
     binary: str = ""
     query_timeout_seconds: int = 20
     warmup_enabled: bool = True
-    warmup_timeout_seconds: int = 90
+    warmup_timeout_seconds: int = 600
     cleanup_conversation: bool = True
     pools: list[str] = field(default_factory=lambda: ["gemini", "3p"])
     pool_models: dict[str, str] = field(
         default_factory=lambda: {"gemini": "", "3p": ""}
     )
+    warmup_windows: dict[str, dict[str, bool]] = field(default_factory=dict)
+    warmup_tiers: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -116,6 +146,13 @@ class AppConfig:
     codex: CodexConfig = field(default_factory=CodexConfig)
     antigravity: AntigravityConfig = field(default_factory=AntigravityConfig)
     config_path: Path | None = None
+
+    def pool_window_switches(self, provider: str, pool: str) -> dict[str, bool]:
+        if provider == "codex":
+            overrides = self.codex.warmup_windows
+        else:
+            overrides = self.antigravity.warmup_windows.get(pool, {})
+        return {name: overrides.get(name, True) for name in WINDOW_SECONDS}
 
 
 def get_config_path(override: str | Path | None = None) -> Path:
@@ -226,6 +263,12 @@ def find_binary(provider: str, configured_binary: str = "") -> str | None:
 
 def _coerce_general(raw: dict[str, Any]) -> GeneralConfig:
     defaults = GeneralConfig()
+    threshold = float(raw.get("full_remaining_threshold", defaults.full_remaining_threshold))
+    if not isfinite(threshold) or not 0 < threshold <= 1:
+        raise ValueError("full_remaining_threshold must be greater than 0 and at most 1")
+    allow_unbounded = raw.get("allow_unbounded_warmups", defaults.allow_unbounded_warmups)
+    if not isinstance(allow_unbounded, bool):
+        raise ValueError("general.allow_unbounded_warmups must be a boolean")
     return GeneralConfig(
         interval_minutes=max(1, int(raw.get("interval_minutes", defaults.interval_minutes))),
         cooldown_seconds=max(0, int(raw.get("cooldown_seconds", defaults.cooldown_seconds))),
@@ -235,9 +278,7 @@ def _coerce_general(raw: dict[str, Any]) -> GeneralConfig:
         failure_backoff_max_seconds=max(
             1, int(raw.get("failure_backoff_max_seconds", defaults.failure_backoff_max_seconds))
         ),
-        full_remaining_threshold=float(
-            raw.get("full_remaining_threshold", defaults.full_remaining_threshold)
-        ),
+        full_remaining_threshold=threshold,
         full_window_tolerance_seconds=max(
             0, int(raw.get("full_window_tolerance_seconds", defaults.full_window_tolerance_seconds))
         ),
@@ -245,8 +286,17 @@ def _coerce_general(raw: dict[str, Any]) -> GeneralConfig:
             0, int(raw.get("full_weekly_tolerance_seconds", defaults.full_weekly_tolerance_seconds))
         ),
         warmup_prompt=str(raw.get("warmup_prompt", defaults.warmup_prompt)),
+        allow_unbounded_warmups=allow_unbounded,
         log_file=str(raw.get("log_file", defaults.log_file)),
     )
+
+
+def _window_switches(raw: Any, path: str) -> dict[str, bool]:
+    if not isinstance(raw, dict) or any(
+        k not in WINDOW_SECONDS or not isinstance(v, bool) for k, v in raw.items()
+    ):
+        raise ValueError(f"{path} must contain only boolean 5h and weekly switches")
+    return raw
 
 
 def _coerce_codex(raw: dict[str, Any]) -> CodexConfig:
@@ -268,6 +318,7 @@ def _coerce_codex(raw: dict[str, Any]) -> CodexConfig:
         extra_exec_args=(
             [str(x) for x in extra_args] if isinstance(extra_args, list) else defaults.extra_exec_args
         ),
+        warmup_windows=_window_switches(raw.get("warmup_windows", {}), "codex.warmup_windows"),
     )
 
 
@@ -279,6 +330,15 @@ def _coerce_antigravity(raw: dict[str, Any]) -> AntigravityConfig:
     if isinstance(raw_pool_models, dict):
         for k, v in raw_pool_models.items():
             pool_models[str(k)] = str(v)
+    windows = raw.get("warmup_windows", {})
+    if not isinstance(windows, dict) or windows.keys() - {"gemini", "3p"}:
+        raise ValueError("antigravity.warmup_windows must contain only gemini and 3p tables")
+    tiers = raw.get("warmup_tiers", {})
+    if not isinstance(tiers, dict) or any(
+        k not in {"gemini", "3p"} or not isinstance(v, str) or v not in ANTIGRAVITY_OUTPUT_TOKENS
+        for k, v in tiers.items()
+    ):
+        raise ValueError("antigravity.warmup_tiers must specify low, medium or high for gemini or 3p")
     return AntigravityConfig(
         enabled=bool(raw.get("enabled", defaults.enabled)),
         binary=str(raw.get("binary", defaults.binary)),
@@ -292,6 +352,11 @@ def _coerce_antigravity(raw: dict[str, Any]) -> AntigravityConfig:
         cleanup_conversation=bool(raw.get("cleanup_conversation", defaults.cleanup_conversation)),
         pools=[str(x) for x in pools] if isinstance(pools, list) else defaults.pools,
         pool_models=pool_models,
+        warmup_windows={
+            pool: _window_switches(switches, f"antigravity.warmup_windows.{pool}")
+            for pool, switches in windows.items()
+        },
+        warmup_tiers=tiers,
     )
 
 
@@ -314,11 +379,20 @@ def load_config(path: str | Path | None = None, *, require_exists: bool = False)
     )
 
 
-def write_default_config(path: str | Path | None = None, *, force: bool = False) -> Path:
-    """Write `DEFAULT_CONFIG_TOML` to the target config file."""
+def write_default_config(
+    path: str | Path | None = None, *, force: bool = False, provider: str = "all"
+) -> Path:
+    """Write a starter config enabling the selected provider or both providers."""
+    if provider not in {"all", "codex", "antigravity"}:
+        raise ValueError(f"Unknown provider: {provider}")
     target = get_config_path(path)
-    if target.exists() and not force:
-        raise FileExistsError(f"Config file already exists: {target}")
+    content = DEFAULT_CONFIG_TOML
+    if provider != "all":
+        content = _CONFIG_TEMPLATE.format(
+            codex_enabled="true" if provider == "codex" else "false",
+            antigravity_enabled="true" if provider == "antigravity" else "false",
+        )
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(DEFAULT_CONFIG_TOML, encoding="utf-8")
+    with target.open("w" if force else "x", encoding="utf-8") as f:
+        f.write(content)
     return target

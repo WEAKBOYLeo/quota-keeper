@@ -12,16 +12,19 @@ class WindowStatus:
 
     name: str
     window_seconds: int
-    remaining_fraction: float
-    used_percent: float
+    remaining_fraction: float | None
+    used_percent: float | None
     resets_at: int | None
     reset_in_seconds: int | None
     disabled: bool = False
     idle: bool = False
     idle_reason: str | None = None
+    remaining_amount: float | None = None
 
     @property
-    def remaining_percent(self) -> float:
+    def remaining_percent(self) -> float | None:
+        if self.remaining_fraction is None:
+            return None
         return round(self.remaining_fraction * 100.0, 2)
 
     def to_dict(self) -> dict[str, Any]:
@@ -90,6 +93,8 @@ class WarmupResult:
     duration_seconds: float = 0.0
     detail: str | None = None
     error: str | None = None
+    target_output_tokens: int | None = None
+    tokens_used: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

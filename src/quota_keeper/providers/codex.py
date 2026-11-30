@@ -51,8 +51,11 @@ def _parse_window(
     raw_mins = raw_win.get("windowDurationMins")
     window_mins = int(raw_mins) if raw_mins is not None else default_mins
     window_seconds = max(60, window_mins * 60)
-    used_percent = float(raw_win.get("usedPercent", 0))
-    remaining_fraction = max(0.0, min(1.0, 1.0 - used_percent / 100.0))
+    raw_used = raw_win.get("usedPercent")
+    used_percent = float(raw_used) if type(raw_used) in (int, float) else None
+    if used_percent is not None and not 0 <= used_percent <= 100:
+        used_percent = None
+    remaining_fraction = 1.0 - used_percent / 100.0 if used_percent is not None else None
     resets_at_raw = raw_win.get("resetsAt")
     resets_at = int(resets_at_raw) if resets_at_raw is not None else None
     reset_in_seconds = (resets_at - now) if resets_at is not None else None
@@ -60,7 +63,7 @@ def _parse_window(
         name=_format_window_name(window_mins, default_name),
         window_seconds=window_seconds,
         remaining_fraction=remaining_fraction,
-        used_percent=round(used_percent, 2),
+        used_percent=round(used_percent, 2) if used_percent is not None else None,
         resets_at=resets_at,
         reset_in_seconds=reset_in_seconds,
         disabled=False,
@@ -91,7 +94,7 @@ def parse_rate_limits_payload(
     if "*" in limit_ids:
         selected_keys = list(buckets.keys())
     else:
-        selected_keys = [k for k in limit_ids if k in buckets]
+        selected_keys = [k for k in dict.fromkeys(limit_ids) if k in buckets]
         if not selected_keys and len(buckets) == 1 and limit_ids == ["codex"]:
             selected_keys = list(buckets.keys())
 
@@ -218,6 +221,7 @@ class CodexProvider:
             if not isinstance(result, dict):
                 raise RuntimeError("Codex app-server returned an unexpected response payload.")
 
+            checked_at = int(time.time()) if now is None else now
             pools = parse_rate_limits_payload(result, checked_at, self.config.limit_ids)
             return ProviderReport(
                 provider=self.name,
@@ -300,6 +304,7 @@ class CodexProvider:
                 proc = subprocess.run(
                     cmd,
                     cwd=td,
+                    stdin=subprocess.DEVNULL,
                     capture_output=True,
                     text=True,
                     timeout=self.config.warmup_timeout_seconds,
@@ -318,7 +323,7 @@ class CodexProvider:
             return WarmupResult(
                 provider=self.name,
                 pool=pool,
-                triggered=True,
+                triggered=False,
                 ok=False,
                 model=model_label or "default",
                 duration_seconds=round(time.monotonic() - t0, 2),
@@ -326,7 +331,10 @@ class CodexProvider:
             )
 
         duration = round(time.monotonic() - t0, 2)
-        if proc.returncode == 0:
+        events = _exec_events(proc.stdout)
+        completed = [event for event in events if event.get("type") == "turn.completed"]
+        tokens_used = _exec_tokens(completed) if proc.returncode == 0 else None
+        if proc.returncode == 0 and completed:
             return WarmupResult(
                 provider=self.name,
                 pool=pool,
@@ -335,9 +343,10 @@ class CodexProvider:
                 model=model_label or "default",
                 duration_seconds=duration,
                 detail="codex exec completed",
+                tokens_used=tokens_used,
             )
 
-        err_msg = _extract_exec_error(proc.stdout, proc.stderr, proc.returncode)
+        err_msg = _extract_exec_error(events, proc.stderr, proc.returncode)
         return WarmupResult(
             provider=self.name,
             pool=pool,
@@ -349,22 +358,40 @@ class CodexProvider:
         )
 
 
-def _extract_exec_error(stdout: str, stderr: str, returncode: int) -> str:
-    for line in reversed(stdout.splitlines()):
-        line = line.strip()
-        if not line:
-            continue
+def _exec_events(stdout: str) -> list[dict[str, Any]]:
+    events = []
+    for line in stdout.splitlines():
         try:
             ev = json.loads(line)
         except json.JSONDecodeError:
             continue
         if isinstance(ev, dict):
-            if ev.get("type") == "error" and ev.get("message"):
-                return str(ev["message"])
-            err = ev.get("error")
-            if isinstance(err, dict) and err.get("message"):
-                return str(err["message"])
-    tail = (stderr or stdout).strip()
+            events.append(ev)
+    return events
+
+
+def _exec_tokens(completed: list[dict[str, Any]]) -> int | None:
+    total = 0
+    for event in completed:
+        usage = event.get("usage")
+        if not isinstance(usage, dict):
+            return None
+        counts = [usage.get(k) for k in ("input_tokens", "output_tokens")]
+        if any(type(count) is not int or count < 0 for count in counts):
+            return None
+        # Cached input and reasoning output are already included in these counts.
+        total += sum(counts)
+    return total or None
+
+
+def _extract_exec_error(events: list[dict[str, Any]], stderr: str, returncode: int) -> str:
+    for ev in reversed(events):
+        if ev.get("type") == "error" and ev.get("message"):
+            return str(ev["message"])
+        err = ev.get("error")
+        if isinstance(err, dict) and err.get("message"):
+            return str(err["message"])
+    tail = stderr.strip()
     if tail:
         return f"codex exec failed (exit {returncode}): {tail[-300:]}"
-    return f"codex exec failed with exit code {returncode}"
+    return f"codex exec did not complete a turn (exit {returncode})"

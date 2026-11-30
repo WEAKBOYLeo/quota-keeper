@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import shlex
 import sys
 import time
 from datetime import datetime
@@ -12,6 +13,7 @@ from typing import Any
 
 from quota_keeper import __version__
 from quota_keeper.config import (
+    ANTIGRAVITY_OUTPUT_TOKENS,
     AppConfig,
     find_binary,
     get_config_path,
@@ -21,7 +23,7 @@ from quota_keeper.config import (
     write_default_config,
 )
 from quota_keeper.models import RunSummary, WindowStatus
-from quota_keeper.providers.antigravity import AntigravityProvider
+from quota_keeper.providers.antigravity import AntigravityProvider, select_model_for_pool
 from quota_keeper.providers.codex import CodexProvider
 from quota_keeper.runner import QuotaRunner
 from quota_keeper.scheduler import (
@@ -34,6 +36,18 @@ from quota_keeper.scheduler import (
     status_schedule,
     uninstall_schedule,
 )
+from quota_keeper.state import TOKEN_LIMITS
+
+
+_SKIP_MESSAGES = {
+    "provider_has_no_hard_token_cap": "strict mode: this CLI has no hard token cap",
+    "awaiting_reset_confirmation": "waiting to observe a running reset timer",
+    "previous_reset_deadline_pending": "the last observed reset deadline is still in the future",
+    "window_warmup_disabled": "no idle window has warm-up enabled",
+    "warmup_disabled": "warm-up is disabled for this provider",
+    "pool_quota_exhausted": "a quota window for this pool is exhausted",
+    "unsupported_warmup_pool": "this pool is available for monitoring only",
+}
 
 
 def _format_duration(seconds: int) -> str:
@@ -69,6 +83,8 @@ def _format_state(window: WindowStatus) -> str:
         return "DISABLED"
     if window.idle:
         return f"IDLE (FULL: {window.idle_reason})"
+    if window.idle_reason:
+        return f"UNKNOWN ({window.idle_reason})"
     return "ACTIVE"
 
 
@@ -86,12 +102,19 @@ def format_summary_table(summary: RunSummary) -> str:
             continue
         for pool in report.pools:
             for win in pool.windows:
+                percent = win.remaining_percent
+                if percent is not None:
+                    remaining = f"{percent:.2f}%"
+                elif win.remaining_amount is not None:
+                    remaining = f"{win.remaining_amount:g} (amount)"
+                else:
+                    remaining = "unknown"
                 rows.append(
                     (
                         report.provider,
                         pool.pool,
                         win.name,
-                        f"{win.remaining_percent:5.1f}%",
+                        remaining,
                         _format_reset(win, report.checked_at),
                         _format_state(win),
                     )
@@ -125,25 +148,77 @@ def format_summary_table(summary: RunSummary) -> str:
         label = "Warm-up plan (dry-run):" if summary.dry_run else "Warm-up actions:"
         lines.append(label)
         for w in summary.warmups:
+            target = f" [target {w.target_output_tokens:,} output tokens]" if w.target_output_tokens else ""
+            usage = f" [{w.tokens_used:,} tokens used]" if w.tokens_used is not None else ""
             if w.skipped_reason:
-                extra = f" ({w.detail})" if w.detail else ""
+                reason = _SKIP_MESSAGES.get(w.skipped_reason, w.skipped_reason)
+                description = ", ".join(part for part in (w.model, w.detail) if part)
+                extra = f" ({description})" if description else ""
                 err_txt = f" [error: {w.error}]" if w.error else ""
                 lines.append(
-                    f"  - {w.provider}:{w.pool} -> skipped: {w.skipped_reason}{extra}{err_txt}"
+                    f"  - {w.provider}:{w.pool} -> skipped: {reason}{target}{extra}{err_txt}"
                 )
             elif w.ok:
                 lines.append(
-                    f"  - {w.provider}:{w.pool} -> warmed up with {w.model} in {w.duration_seconds:.2f}s ({w.detail})"
+                    f"  - {w.provider}:{w.pool} -> request completed with {w.model} in "
+                    f"{w.duration_seconds:.2f}s ({w.detail}){target}{usage}"
                 )
             else:
-                lines.append(
-                    f"  - {w.provider}:{w.pool} -> FAILED ({w.model}): {w.error}"
-                )
+                extra = f" ({w.detail})" if w.detail else ""
+                lines.append(f"  - {w.provider}:{w.pool} -> FAILED ({w.model}): {w.error}{target}{usage}{extra}")
+    elif not lines:
+        lines.append("No quota windows matched.")
     elif not summary.dry_run and not errors:
         lines.append("")
-        lines.append("All checked quota pools are active; no warm-up needed.")
+        lines.append("No eligible idle quota windows found.")
 
     return "\n".join(lines)
+
+
+def _show_config(cfg: AppConfig, state_path: Path, *, as_json: bool) -> None:
+    pools = []
+    for provider, pool in (("codex", "codex"), ("antigravity", "gemini"), ("antigravity", "3p")):
+        pcfg = cfg.codex if provider == "codex" else cfg.antigravity
+        tier = cfg.antigravity.warmup_tiers.get(pool, "low") if provider == "antigravity" else None
+        pools.append({
+            "provider": provider,
+            "pool": pool,
+            "provider_enabled": pcfg.enabled,
+            "provider_warmup_enabled": pcfg.warmup_enabled,
+            "warmup_windows": cfg.pool_window_switches(provider, pool),
+            "tier": tier,
+            "target_output_tokens": ANTIGRAVITY_OUTPUT_TOKENS.get(tier) if tier else None,
+        })
+
+    config_path = cfg.config_path or get_config_path()
+    has_config = config_path.is_file()
+    allow_unbounded = cfg.general.allow_unbounded_warmups
+    if as_json:
+        print(json.dumps({
+            "config_path": str(config_path),
+            "config_exists": has_config,
+            "state_path": str(state_path),
+            "allow_unbounded_warmups": allow_unbounded,
+            "token_limits": TOKEN_LIMITS,
+            "pools": pools,
+        }, indent=2))
+        return
+
+    print(f"Config: {config_path}" + ("" if has_config else " (using built-in defaults)"))
+    print(f"State:  {state_path}")
+    mode = "estimate before sending, account for usage afterward" if allow_unbounded else "strict, warm-ups blocked"
+    print(f"Warm-up policy: {mode}")
+    print(f"Token budgets: {TOKEN_LIMITS['5h']:,} per 5 hours, {TOKEN_LIMITS['weekly']:,} per week")
+    for entry in pools:
+        label = f"{entry['provider']}:{entry['pool']}"
+        windows = ", ".join(f"{window}={'on' if enabled else 'off'}" for window, enabled in entry["warmup_windows"].items())
+        if not entry["provider_enabled"]:
+            windows = f"provider disabled ({windows})"
+        elif not entry["provider_warmup_enabled"]:
+            windows = f"provider warm-up disabled ({windows})"
+        if entry["tier"]:
+            windows += f", {entry['tier']} tier ({entry['target_output_tokens']:,} output tokens)"
+        print(f"  {label:<20} {windows}")
 
 
 def _run_doctor(cfg: AppConfig, state_path: Path) -> dict[str, Any]:
@@ -197,7 +272,9 @@ def _run_doctor(cfg: AppConfig, state_path: Path) -> dict[str, Any]:
                 agy_info["resolved_models"] = {}
                 for pool_name in cfg.antigravity.pools:
                     try:
-                        agy_info["resolved_models"][pool_name] = provider.resolve_model(pool_name)
+                        agy_info["resolved_models"][pool_name] = select_model_for_pool(
+                            pool_name, models, cfg.antigravity.pool_models,
+                        )
                     except Exception as exc:
                         agy_info["resolved_models"][pool_name] = f"error: {exc}"
             except Exception as exc:
@@ -268,7 +345,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_status.add_argument("--json", action="store_true", help="Print JSON output")
 
     p_check = subparsers.add_parser(
-        "check", parents=[common], help="Check quotas and trigger minimal warm-ups for idle full pools"
+        "check", parents=[common], help="Check quotas and run eligible warm-ups if configured"
     )
     p_check.add_argument(
         "--provider", choices=("all", "codex", "antigravity"), default="all"
@@ -294,6 +371,15 @@ def build_parser() -> argparse.ArgumentParser:
         "init", parents=[common], help="Write default configuration file"
     )
     p_init.add_argument("--force", action="store_true", help="Overwrite existing config file")
+    p_init.add_argument(
+        "--provider", choices=("all", "codex", "antigravity"), default="all",
+        help="Enable both providers or just one in the new config",
+    )
+
+    p_config = subparsers.add_parser(
+        "config", parents=[common], help="Show config path, warm-up policy, and six window switches"
+    )
+    p_config.add_argument("--json", action="store_true", help="Print JSON output")
 
     p_doctor = subparsers.add_parser(
         "doctor", parents=[common], help="Verify binaries, auth status, model resolution, and scheduler"
@@ -331,11 +417,18 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "init":
         try:
-            written = write_default_config(config_override, force=args.force)
-        except FileExistsError as exc:
-            print(f"Error: {exc}. Pass --force to overwrite.", file=sys.stderr)
+            written = write_default_config(config_override, force=args.force, provider=args.provider)
+        except FileExistsError:
+            print(f"Config already exists at {get_config_path(config_override)}. Edit it or use --force to replace it.", file=sys.stderr)
+            return 1
+        except OSError as exc:
+            print(f"Error writing config: {exc}", file=sys.stderr)
             return 1
         print(f"Wrote default configuration to {written}")
+        inspect_cmd = ["quota-keeper", "config"]
+        if config_override is not None:
+            inspect_cmd.extend(["--config", str(written)])
+        print(f"Inspect settings with: {shlex.join(inspect_cmd)}")
         return 0
 
     try:
@@ -345,6 +438,10 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     state_path = get_state_path(state_override)
+
+    if args.command == "config":
+        _show_config(cfg, state_path, as_json=args.json)
+        return 0
 
     if args.command == "doctor":
         doc = _run_doctor(cfg, state_path)

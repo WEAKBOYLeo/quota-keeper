@@ -1,128 +1,98 @@
 # quota-keeper
 
-[English](README.md) | **简体中文**
+**简体中文** · [English](README.md)
 
-一个零外部依赖的轻量命令行工具与后台定时任务，用于监控 **Antigravity (`agy`)** 和 **OpenAI Codex (`codex`)** 的 5 小时额度与周额度及重置时间；当检测到额度是满的且重置计时尚未开始时，自动发起一次极简请求消耗极少量额度，从而提前启动重置倒计时。
+[![CI](https://github.com/WEAKBOYLeo/quota-keeper/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/WEAKBOYLeo/quota-keeper/actions/workflows/ci.yml)
 
-## 为什么需要它？
+在终端查看 **OpenAI Codex** 和 **Google Antigravity** 的 5 小时额度、周额度和重置时间。查询额度不消耗模型 Token。也可以为满额闲置的窗口配置预热，请求启动重置计时。
 
-Antigravity 和 Codex 的订阅重置窗口通常只在重置后**第一次发起请求**时才开始计时。如果额度重置后长时间不使用（窗口保持 100% 满额闲置），重置计时器就不会走动，等真正开始写代码时才发现必须重新等待完整的 5 小时或周重置周期。
+| 额度池 | 5 小时开关 | 周额度开关 | 预热任务 |
+| --- | --- | --- | --- |
+| Codex | `5h` | `weekly` | 简短回复 |
+| Antigravity Gemini | `5h` | `weekly` | 约 1K、5K 或 20K 输出 Token |
+| Antigravity 第三方模型（`3p`） | `5h` | `weekly` | 约 1K、5K 或 20K 输出 Token |
 
-`quota-keeper` 通过以下方式自动解决这个问题：
-1. **每 5 分钟零消耗查询额度**：
-   - **Codex (`codex`)**：通过官方 `codex app-server --listen stdio://` 的 JSON-RPC 方法 `account/rateLimits/read` 读取 5 小时与周额度及精确重置时间戳（不消耗模型额度）。
-   - **Antigravity (`agy`)**：在伪终端（PTY）中通过临时 `--settings` 注入 `statusLine` 钩子短暂启动 `agy` 获取实时 `quota` JSON（不发送对话消息，不消耗额度），同时覆盖 `gemini`（`gemini-5h` / `gemini-weekly`）与第三方 `3p`（`3p-5h` / `3p-weekly`）两个额度池。
-2. **精准判断“未开始计算重置时间”**：
-   - 当剩余额度满额（`remaining_fraction >= 0.999`）且重置时间为空、`1970-01-01T00:00:00Z`（epoch 0）、已过期，或剩余倒计时接近完整窗口时长（如 `>= 5h - 60s`）时，判定为 `IDLE (FULL)`。
-   - **防抖与防循环刷额度**：记录上一次观察到的重置时间戳，若计时器已固定并正常递减则跳过；内置每池冷却时间（默认 `900s`）、失败指数退避和 `flock` 并发文件锁。
-3. **极简保活触发与隔离**：
-   - **Codex**：在临时空目录中执行 `codex exec --ephemeral --skip-git-repo-check -s read-only "Reply with OK only."`，不留会话记录、不读取项目文件。
-   - **Antigravity**：按额度池自动挑选最轻量的模型（如 `gemini` 优先选 `flash-low`，`3p` 优先选 `claude-sonnet-...-low` / `gpt-oss-...`，且绝不用 Gemini 冒充 `3p`），执行 `agy -p "Reply with OK only." --output-format json --disable-slash-commands`，并在结束后自动清理临时会话（`agy conversations clean`）。
-
-## 前置条件
-
-- **Python 3.11+**（仅使用标准库，无需额外第三方依赖）
-- 本地已安装并完成过一次交互式登录：
-  - `codex`（`codex login`）
-  - `agy`（运行一次 `agy` 或 `agy acp --login`）
-
-## 安装方式
-
-### 方式一：`uv` 安装（推荐）
-
-本地仓库安装：
-```bash
-uv tool install .
-```
-
-或从 GitHub 直接安装：
-```bash
-uv tool install git+https://github.com/WEAKBOYLeo/quota-keeper.git
-```
-
-### 方式二：`pipx` 或 `pip` 安装
-
-```bash
-pipx install .
-# 或者
-python3 -m pip install --user .
-```
-
-### 方式三：一键安装脚本
-
-```bash
-git clone https://github.com/WEAKBOYLeo/quota-keeper.git
-cd quota-keeper
-./install.sh              # 安装 CLI
-./install.sh --schedule   # 安装 CLI 并启用每 5 分钟后台定时任务
-```
+> [!IMPORTANT]
+> 默认开启严格模式。当前两个服务的命令行工具无法为单次请求设定总 Token 硬上限，因此严格模式会拦住预热请求。额度查询和后台定时检查可以照常使用。
 
 ## 快速上手
 
-1. 体检二进制路径、登录态和自动模型选择：
-   ```bash
-   quota-keeper doctor
-   ```
+适用于 Linux 和 macOS，需要 Python 3.11+。先登录至少一个服务（`codex login` 或 `agy`），再用 `uv` 安装：
 
-2. 查看当前 5 小时和周额度及重置时间（0 额度消耗）：
-   ```bash
-   quota-keeper status
-   quota-keeper status --json
-   ```
-
-3. 演练检测与触发计划（不实际发模型请求）：
-   ```bash
-   quota-keeper check --dry-run
-   ```
-
-4. 生成默认配置文件（可选）：
-   ```bash
-   quota-keeper init
-   ```
-
-5. 安装并启动每 5 分钟一次的后台定时检查：
-   ```bash
-   # Linux (systemd --user) 或 macOS (launchd)
-   quota-keeper schedule install
-
-   # 查看定时器状态
-   quota-keeper schedule status
-
-   # 仅打印配置（包括 cron 示例），不写入系统
-   quota-keeper schedule print
-   ```
-
-卸载命令：
-```bash
-quota-keeper schedule uninstall
-# 或在仓库目录执行 ./uninstall.sh
+```sh
+uv tool install git+https://github.com/WEAKBOYLeo/quota-keeper.git
+quota-keeper init
+quota-keeper config
+quota-keeper status
 ```
+
+只使用一个服务时，把初始化命令换成 `quota-keeper init --provider codex` 或 `quota-keeper init --provider antigravity`。已有配置时，直接编辑 `quota-keeper config` 显示的文件。临时只查一个服务可用 `quota-keeper status --provider codex` 或 `quota-keeper status --provider antigravity`。
+
+<details>
+<summary>其他安装方式和更新命令</summary>
+
+- 克隆仓库后，可运行 `./install.sh`、`uv tool install .` 或 `pipx install .`。
+- 从 GitHub 安装的版本可用 `uv tool install --upgrade --force git+https://github.com/WEAKBOYLeo/quota-keeper.git` 更新。
+- 安装后找不到命令时，运行 `uv tool update-shell` 并重开终端。
+
+</details>
+
+## 配置自动预热
+
+编辑 `~/.config/quota-keeper/config.toml` 中的对应段落。自定义路径以 `quota-keeper config` 显示的结果为准。[完整配置示例](config.example.toml)
+
+```toml
+[codex.warmup_windows]
+5h = true
+weekly = true
+
+[antigravity.warmup_windows.gemini]
+5h = true
+weekly = true
+
+[antigravity.warmup_windows.3p]
+5h = true
+weekly = true
+
+[antigravity.warmup_tiers]
+gemini = "low"
+3p = "low"
+```
+
+设为 `false` 可关闭该窗口单独触发预热的能力。它仍可查询，也可能受同池另一个窗口触发的请求影响。Antigravity 可分别用 `low`、`medium`、`high` 请求约 1,000、5,000、20,000 个输出 Token，实际输出长度由模型决定。
+
+如果能接受单次请求超出估算，在 `[general]` 中设置 `allow_unbounded_warmups = true`。工具会合并统计两个服务的预热用量，检查**最近 5 小时 50,000 Token** 和**最近 7 天 100,000 Token** 两条滚动预算。发起请求前检查估算用量，结束后按报告扣账。请求中断或缺少用量报告时，锁住整周预算。
+
+先演练，再启动定时检查：
+
+```sh
+quota-keeper config
+quota-keeper check --dry-run
+quota-keeper schedule install
+quota-keeper schedule status
+```
+
+后台任务默认每 5 分钟检查一次。Linux 使用 systemd 用户定时器，macOS 使用 launchd，也支持 cron。运行 `quota-keeper schedule uninstall` 可停止并移除任务。
 
 ## 常用命令
 
-| 命令 | 说明 |
-|---|---|
-| `quota-keeper status [--provider all\|codex\|antigravity] [--pool NAME] [--json]` | 只读查询当前额度和窗口状态（`ACTIVE` / `IDLE (FULL)`）。 |
-| `quota-keeper check [--dry-run] [--force] [--provider ...] [--pool ...] [--json]` | 检查并在必要时为每个闲置池触发一次极简保活任务。 |
-| `quota-keeper watch [--interval SEC] [--dry-run] [--once]` | 前台循环轮询。 |
-| `quota-keeper init [--force]` | 生成默认配置文件 `~/.config/quota-keeper/config.toml`。 |
-| `quota-keeper doctor [--json]` | 检查环境、CLI 可用性、登录态、模型映射和定时任务状态。 |
-| `quota-keeper schedule {install,uninstall,status,print}` | 管理 `systemd --user`、`launchd` 或生成 `cron` 配置。 |
+| 命令 | 用途 |
+| --- | --- |
+| `quota-keeper config [--json]` | 离线查看配置路径、六个开关、任务档位和 Token 策略。 |
+| `quota-keeper status [--provider ...] [--pool ...] [--json]` | 查询额度余额、重置时间和计时状态。 |
+| `quota-keeper check --dry-run` | 演练预热并查看跳过原因。 |
+| `quota-keeper check` | 检查额度，按配置发起符合条件的预热。 |
+| `quota-keeper watch --dry-run` | 在前台连续演练。 |
+| `quota-keeper doctor` | 检查命令路径、登录状态、模型选择和后台任务。 |
+| `quota-keeper schedule print` | 预览生成的定时任务配置。 |
 
-全局参数：`--config <路径>`、`--state <路径>`、`-v`/`--verbose`、`--version`。
-
-## 配置与状态文件
-
-- 配置文件：`~/.config/quota-keeper/config.toml`（完整注释见 [config.example.toml](config.example.toml)），支持通过 `--config` 或 `QUOTA_KEEPER_CONFIG` 覆盖。
-- 状态与日志：`~/.local/state/quota-keeper/` 下的 `state.json`（权限 `0600`）、`run.lock` 和 `quota-keeper.log`。
-- 隐私保护：所有输出和日志都会自动脱敏 `email` 与 `accountId`。
+可用 `--config <路径>`、`--state <路径>` 指定文件。手动运行和后台任务应使用同一个状态文件，才能共享预热记录和 Token 预算。默认状态目录为 `~/.local/state/quota-keeper/`。
 
 ## 常见问题
 
-- **后台定时器找不到 `agy` 或 `codex`**：`quota-keeper` 会自动检索 `~/.local/bin`、`~/.gemini/bin`、`~/.codex/packages/standalone/current/bin`、`/usr/local/bin` 和 `/opt/homebrew/bin`。也可在 `config.toml` 中显式设置 `binary = "..."` 或配置环境变量 `QUOTA_KEEPER_AGY_BIN` / `QUOTA_KEEPER_CODEX_BIN`。
-- **提示 `Antigravity CLI is not signed in`**：说明 `agy` CLI 尚未缓存登录凭据，运行一次 `agy`（或 `agy acp --login`）完成浏览器登录即可。
-- **如果只想让 Gemini 或 Codex 自动启动计时，不想触发 `3p`**：可以在 `config.toml` 的 `[antigravity]` 中设置 `pools = ["gemini"]`。
+- **提示严格模式拦住了预热。** 用 `quota-keeper config` 查看当前策略。严格模式下仍可查询额度。
+- **额度显示 100%，但没发起预热。** 倒计时接近完整时长时，需要连续观察两次。已发过的同档任务会等到观察到计时运行并重置后才重新触发。`--force` 只跳过冷却和失败退避。
+- **找不到命令或登录失败。** 运行 `quota-keeper doctor` 检查。自动检测失败时，可在 `[codex]` 或 `[antigravity]` 中设置 `binary = "/path/to/cli"`。
+- **想指定 Antigravity 模型。** 先运行 `agy models` 查看名称，再在 `[antigravity.pool_models]` 中为对应池设置模型。
 
-## 开源协议
-
-[MIT](LICENSE)
+[MIT 许可证](LICENSE)

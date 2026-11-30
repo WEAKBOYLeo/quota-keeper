@@ -24,10 +24,17 @@ def evaluate_window_idle(
     if window.disabled:
         return (False, None)
 
+    if window.remaining_fraction is None:
+        return (False, "remaining_fraction_unknown")
     if window.remaining_fraction < full_remaining_threshold:
         return (False, None)
 
+    if window.window_seconds <= 0:
+        return (False, "window_duration_unknown")
+
     if window.resets_at is None:
+        if (window.reset_in_seconds or 0) > 0:
+            return (False, "reset_time_unconfirmed")
         return (True, "reset_time_unset")
 
     if window.resets_at <= 0:
@@ -36,26 +43,31 @@ def evaluate_window_idle(
     if window.resets_at <= now:
         return (True, "reset_time_expired")
 
-    remaining_secs = (
-        window.reset_in_seconds
-        if window.reset_in_seconds is not None
-        else (window.resets_at - now)
-    )
-    if remaining_secs <= 0:
-        return (True, "reset_in_zero")
-
+    remaining_secs = window.resets_at - now
     tolerance = tolerance_weekly if window.window_seconds >= 86400 else tolerance_5h
-    if remaining_secs >= (window.window_seconds - tolerance):
-        if (
-            prev_resets_at is not None
-            and prev_checked_at is not None
-            and (now - prev_checked_at) >= 30
-            and abs(window.resets_at - prev_resets_at) <= 5
-        ):
-            return (False, None)
-        return (True, "reset_time_full_window")
+    tolerance = min(tolerance, window.window_seconds // 2)
+    if remaining_secs < window.window_seconds - tolerance:
+        return (False, None)
+    if remaining_secs > window.window_seconds + tolerance:
+        return (False, "reset_time_unconfirmed")
 
-    return (False, None)
+    # A timer at its full duration may have just started. Verify whether its
+    # deadline stays fixed or moves forward with the time of each observation.
+    if prev_resets_at is not None and prev_checked_at is not None:
+        elapsed = now - prev_checked_at
+        if elapsed >= 5:
+            jitter = min(5, elapsed // 3)
+            shift = window.resets_at - prev_resets_at
+            if abs(shift) <= jitter:
+                return (False, None)
+            previous_remaining = prev_resets_at - prev_checked_at
+            if (
+                abs(previous_remaining - window.window_seconds) <= tolerance
+                and abs(shift - elapsed) <= jitter
+            ):
+                return (True, "reset_time_full_window")
+
+    return (False, "reset_time_unconfirmed")
 
 
 def annotate_pool_windows(

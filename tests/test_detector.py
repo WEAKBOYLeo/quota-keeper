@@ -67,13 +67,13 @@ class DetectorTests(unittest.TestCase):
         self.assertTrue(idle)
         self.assertEqual(reason, "reset_time_expired")
 
-    def test_full_window_reset_in_zero_is_idle(self) -> None:
+    def test_future_deadline_takes_precedence_over_stale_zero_countdown(self) -> None:
         w = self._window(remaining_fraction=1.0, resets_at=self.now + 100, reset_in_seconds=0)
         idle, reason = evaluate_window_idle(w, self.now, 0.999, 60, 300)
-        self.assertTrue(idle)
-        self.assertEqual(reason, "reset_in_zero")
+        self.assertFalse(idle)
+        self.assertIsNone(reason)
 
-    def test_rolling_full_window_detected_when_drifting_or_new(self) -> None:
+    def test_rolling_full_window_requires_two_consistent_observations(self) -> None:
         w = self._window(
             remaining_fraction=1.0,
             resets_at=self.now + 17990,
@@ -81,8 +81,8 @@ class DetectorTests(unittest.TestCase):
         )
         # First observation
         idle, reason = evaluate_window_idle(w, self.now, 0.999, 60, 300)
-        self.assertTrue(idle)
-        self.assertEqual(reason, "reset_time_full_window")
+        self.assertFalse(idle)
+        self.assertEqual(reason, "reset_time_unconfirmed")
 
         # Subsequent observation 300s later where resets_at drifted forward with now
         idle2, reason2 = evaluate_window_idle(
@@ -125,7 +125,10 @@ class DetectorTests(unittest.TestCase):
             resets_at=self.now + 604550,
             reset_in_seconds=604550,
         )
-        idle, reason = evaluate_window_idle(w, self.now, 0.999, 60, 300)
+        idle, reason = evaluate_window_idle(
+            w, self.now, 0.999, 60, 300,
+            prev_resets_at=w.resets_at - 300, prev_checked_at=self.now - 300,
+        )
         self.assertTrue(idle)
         self.assertEqual(reason, "reset_time_full_window")
 

@@ -46,8 +46,13 @@ class ConfigDiscoveryTests(unittest.TestCase):
             cfg_path = Path(td) / "config.toml"
             cfg_path.write_text(
                 '[general]\ninterval_minutes = 10\ncooldown_seconds = 1200\n'
+                'allow_unbounded_warmups = true\n'
+                '[codex.warmup_windows]\n5h = false\nweekly = true\n'
                 '[antigravity]\npools = ["gemini"]\n'
-                '[antigravity.pool_models]\ngemini = "gemini-3.8-flash-low"\n',
+                '[antigravity.pool_models]\ngemini = "gemini-3.8-flash-low"\n'
+                '[antigravity.warmup_windows.gemini]\n5h = true\nweekly = false\n'
+                '[antigravity.warmup_windows.3p]\n5h = false\nweekly = true\n'
+                '[antigravity.warmup_tiers]\ngemini = "high"\n3p = "medium"\n',
                 encoding="utf-8",
             )
             cfg = load_config(cfg_path, require_exists=True)
@@ -55,6 +60,12 @@ class ConfigDiscoveryTests(unittest.TestCase):
             self.assertEqual(cfg.general.cooldown_seconds, 1200)
             self.assertEqual(cfg.antigravity.pools, ["gemini"])
             self.assertEqual(cfg.antigravity.pool_models["gemini"], "gemini-3.8-flash-low")
+            self.assertTrue(cfg.general.allow_unbounded_warmups)
+            self.assertEqual(cfg.codex.warmup_windows, {"5h": False, "weekly": True})
+            self.assertEqual(cfg.antigravity.warmup_windows, {
+                "gemini": {"5h": True, "weekly": False}, "3p": {"5h": False, "weekly": True},
+            })
+            self.assertEqual(cfg.antigravity.warmup_tiers, {"gemini": "high", "3p": "medium"})
 
 
 class CodexProviderTests(unittest.TestCase):
@@ -126,11 +137,16 @@ if sys.argv[1:3] == ["app-server", "--listen"]:
 
     def test_codex_warmup_invokes_ephemeral_readonly_exec(self) -> None:
         provider = CodexProvider(CodexConfig(model="gpt-5.6-luna"), binary_override="/usr/bin/codex")
-        completed = subprocess.CompletedProcess(args=[], returncode=0, stdout='{"type":"done"}\n', stderr="")
+        event = {"type": "turn.completed", "usage": {
+            "input_tokens": 9000, "cached_input_tokens": 8000, "output_tokens": 100,
+            "reasoning_output_tokens": 50,
+        }}
+        completed = subprocess.CompletedProcess(args=[], returncode=0, stdout=json.dumps(event), stderr="")
         with mock.patch("quota_keeper.providers.codex.subprocess.run", return_value=completed) as run_mock:
             res = provider.warmup("codex", "Reply with OK only.")
         self.assertTrue(res.ok)
         self.assertTrue(res.triggered)
+        self.assertEqual(res.tokens_used, 9100)
         cmd = run_mock.call_args.args[0]
         self.assertIn("--ephemeral", cmd)
         self.assertIn("--skip-git-repo-check", cmd)
@@ -139,6 +155,19 @@ if sys.argv[1:3] == ["app-server", "--listen"]:
 
 
 class AntigravityProviderTests(unittest.TestCase):
+    def test_missing_percentages_and_countdown_only_are_preserved(self) -> None:
+        now = 1_800_000_000
+        payload = {"quota": {
+            "3p-5h": {"remaining_amount": 5},
+            "3p-weekly": {"remaining_fraction": 1, "reset_in_seconds": 400_000},
+        }}
+        short, long = parse_statusline_payload(payload, now, ["3p"])[0].windows
+        self.assertIsNone(short.remaining_fraction)
+        self.assertEqual(short.remaining_amount, 5)
+        self.assertEqual(long.resets_at, now + 400_000)
+        codex = parse_rate_limits_payload({"rateLimits": {"primary": {}}}, now, ["codex"])
+        self.assertIsNone(codex[0].windows[0].remaining_fraction)
+
     def test_parse_statusline_payload(self) -> None:
         now = 1_800_000_000
         payload = {
@@ -240,7 +269,11 @@ time.sleep(2)
     def test_antigravity_warmup_and_cleanup(self) -> None:
         cfg = AntigravityConfig(pool_models={"gemini": "gemini-3.8-flash-low", "3p": "claude-sonnet-5-5-low"})
         provider = AntigravityProvider(cfg, binary_override="/usr/bin/agy")
-        headless_out = json.dumps({"status": "SUCCESS", "conversation_id": "conv-123", "response": "OK"})
+        headless_out = json.dumps({
+            "status": "SUCCESS", "conversation_id": "conv-123", "response": "OK",
+            "usage": {"input_tokens": 10200, "output_tokens": 400, "thinking_tokens": 200,
+                      "cache_read_tokens": 5000, "total_tokens": 10600},
+        })
         calls: list[list[str]] = []
 
         def fake_run(cmd, **kwargs):
@@ -254,6 +287,7 @@ time.sleep(2)
 
         self.assertTrue(res.ok)
         self.assertEqual(res.model, "claude-sonnet-5-5-low")
+        self.assertEqual(res.tokens_used, 15800)
         self.assertIn("cleaned conversation", res.detail or "")
         self.assertEqual(len(calls), 2)
         self.assertIn("--disable-slash-commands", calls[0])

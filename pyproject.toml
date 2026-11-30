@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "quota-keeper"
-version = "0.1.0"
-description = "Monitor 5-hour and weekly quotas for Antigravity and Codex CLIs and automatically start idle reset timers."
+version = "0.2.0"
+description = "Check Codex and Antigravity quotas with six window switches and optional budgeted warm-ups."
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.11"
