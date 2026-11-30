@@ -8,7 +8,7 @@ Check the 5-hour and weekly quotas for **OpenAI Codex** and **Google Antigravity
 
 | Quota pool | 5-hour switch | Weekly switch | Warm-up |
 | --- | --- | --- | --- |
-| Codex | `5h` | `weekly` | Short reply |
+| Codex | `5h` | `weekly` | 1K, 5K, or 20K output target |
 | Antigravity Gemini | `5h` | `weekly` | 1K, 5K, or 20K output target |
 | Antigravity third-party models (`3p`) | `5h` | `weekly` | 1K, 5K, or 20K output target |
 
@@ -51,6 +51,9 @@ antigravity  3p      5h      100.00%    epoch 0 (not started)  IDLE (FULL: reset
 Edit the sections shown below in `~/.config/quota-keeper/config.toml`, or use the path shown by `quota-keeper config`. The [full configuration example](config.example.toml) lists all settings.
 
 ```toml
+[codex]
+warmup_tier = "low"
+
 [codex.warmup_windows]
 5h = true
 weekly = true
@@ -68,9 +71,9 @@ gemini = "low"
 3p = "low"
 ```
 
-Set a switch to `false` to keep that window from independently triggering a warm-up. One request can affect both windows in its pool. For Antigravity, `low`, `medium`, and `high` request about 1,000, 5,000, and 20,000 output tokens. The model determines the final output length.
+Set a switch to `false` to keep that window from independently triggering a warm-up. One request can affect both windows in its pool. All three pools use the same English-to-Simplified-Chinese transport notices at the same tier. The prompt asks for 24, 120, or 480 complete numbered lines for `low`, `medium`, and `high`, with approximate targets of 1,000, 5,000, and 20,000 output tokens. Older Codex configurations default to `low` and use the shared task in place of `general.warmup_prompt`.
 
-If you accept the risk of a single request exceeding its estimate, set `allow_unbounded_warmups = true` under `[general]`. The local state file tracks **50,000 tokens per rolling 5 hours** and **100,000 tokens per rolling 7 days** across providers. Requests are checked against an estimate before launch and charged from reported usage afterward. An interrupted request or missing usage report holds the weekly budget.
+If you accept the risk of a single request exceeding its estimate, set `allow_unbounded_warmups = true` under `[general]`. Each quota pool has its own rolling budgets of **50,000 tokens per 5 hours** and **100,000 tokens per 7 days**. The output target controls the translation length. The budget estimates the whole request before launch and uses reported usage afterward, including input and output as well as cache reads and thinking reported by Antigravity. An interrupted request or missing usage report holds the weekly budget for that pool. Unattributed entries from older versions count toward each pool until they expire.
 
 Preview your configuration before scheduling:
 

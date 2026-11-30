@@ -21,9 +21,6 @@ full_remaining_threshold = 0.999
 full_window_tolerance_seconds = 60
 full_weekly_tolerance_seconds = 300
 
-# Minimal prompt sent when a full/unstarted window needs to start its reset clock.
-warmup_prompt = "Reply with OK only."
-
 # The current provider CLIs cannot cap total tokens before generation.
 # Enable only if you accept per-request overrun risk with local budget accounting.
 allow_unbounded_warmups = false
@@ -38,6 +35,8 @@ binary = ""
 query_timeout_seconds = 20
 warmup_enabled = true
 warmup_timeout_seconds = 90
+# Translation tier: low = 1,000, medium = 5,000, high = 20,000 target output tokens.
+warmup_tier = "low"
 # Optional model slug (e.g., "gpt-5.6-luna"); empty uses Codex default.
 model = ""
 # Rate-limit buckets to track (use ["*"] to track all returned limit IDs).

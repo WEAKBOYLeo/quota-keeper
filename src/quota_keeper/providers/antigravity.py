@@ -513,6 +513,7 @@ class AntigravityProvider:
         finished_reason = parsed.get("finished_reason") if parsed else None
         ended_early = finished_reason in ("print_timeout", "interrupted", "error")
         if proc.returncode == 0 and parsed and parsed.get("status") == "SUCCESS" and not ended_early:
+            tokens_used, token_usage = _headless_token_usage(parsed)
             conv_id = str(parsed.get("conversation_id") or "")
             notes = ["agy -p completed"]
             if conv_id and self.config.cleanup_conversation:
@@ -529,7 +530,8 @@ class AntigravityProvider:
                 model=model,
                 duration_seconds=duration,
                 detail="; ".join(notes),
-                tokens_used=_headless_tokens(parsed),
+                tokens_used=tokens_used,
+                token_usage=token_usage,
             )
 
         err = ""
@@ -548,17 +550,18 @@ class AntigravityProvider:
         )
 
 
-def _headless_tokens(parsed: dict[str, Any] | None) -> int | None:
-    usage = parsed.get("usage") if parsed else None
+def _headless_token_usage(parsed: dict[str, Any]) -> tuple[int | None, dict[str, int] | None]:
+    usage = parsed.get("usage")
     if not isinstance(usage, dict):
-        return None
-    counts = [usage.get(k) for k in ("total_tokens", "input_tokens", "output_tokens")]
-    counts += [usage.get(k, 0) for k in ("thinking_tokens", "cache_read_tokens")]
-    if any(type(count) is not int or count < 0 for count in counts):
-        return None
-    total, input_tokens, output_tokens, thinking, cached = counts
+        return None, None
+    counts = {key: usage.get(key) for key in ("total_tokens", "input_tokens", "output_tokens")}
+    counts.update({key: usage.get(key, 0) for key in ("thinking_tokens", "cache_read_tokens")})
+    if any(type(count) is not int or count < 0 for count in counts.values()):
+        return None, None
     # Headless totals exclude cache reads and thinking tokens.
-    return max(total, input_tokens + output_tokens) + cached + thinking or None
+    subtotal = max(counts["total_tokens"], counts["input_tokens"] + counts["output_tokens"])
+    total = subtotal + counts["cache_read_tokens"] + counts["thinking_tokens"]
+    return total or None, counts
 
 
 def _parse_headless_json(stdout: str) -> dict[str, Any] | None:

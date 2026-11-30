@@ -42,7 +42,7 @@ class SchedulerAndCliTests(unittest.TestCase):
             self.assertEqual(cfg["token_limits"], {"5h": 50_000, "weekly": 100_000})
             self.assertEqual([pool["provider_enabled"] for pool in cfg["pools"]], [False, True, True])
             self.assertEqual(cfg["pools"][0]["warmup_windows"], {"5h": False, "weekly": True})
-            self.assertEqual(cfg["pools"][2]["target_output_tokens"], 1_000)
+            self.assertEqual([pool["target_output_tokens"] for pool in cfg["pools"]], [1_000] * 3)
 
     def test_scheduler_templates(self) -> None:
         svc, tmr = render_systemd_units(["%h/.local/bin/quota-keeper"], 5)

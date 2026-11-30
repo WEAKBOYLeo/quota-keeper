@@ -95,6 +95,7 @@ class WarmupResult:
     error: str | None = None
     target_output_tokens: int | None = None
     tokens_used: int | None = None
+    token_usage: dict[str, int] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

@@ -9,7 +9,6 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from quota_keeper.config import (
-    ANTIGRAVITY_OUTPUT_TOKENS,
     WINDOW_SECONDS,
     AppConfig,
     get_lock_path,
@@ -27,6 +26,7 @@ from quota_keeper.state import (
     check_token_budget,
     record_warmup_result,
 )
+from quota_keeper.warmup import OUTPUT_TOKENS, build_translation_prompt
 
 
 class ProviderAdapter(Protocol):
@@ -192,9 +192,11 @@ class QuotaRunner:
                         if active_timer:
                             observation["active_resets_at"] = w.resets_at
                         else:
-                            for field in ("active_resets_at", "attempted_output_tokens"):
-                                if field in prior:
-                                    observation[field] = prior[field]
+                            # A confirmed moving full-window deadline supersedes the last fixed deadline.
+                            if w.idle_reason != "reset_time_full_window" and "active_resets_at" in prior:
+                                observation["active_resets_at"] = prior["active_resets_at"]
+                            if "attempted_output_tokens" in prior:
+                                observation["attempted_output_tokens"] = prior["attempted_output_tokens"]
                         state["windows"][win_key] = observation
 
                 reports.append(report)
@@ -206,10 +208,11 @@ class QuotaRunner:
                     warmups.append(result)
                     if not dry_run and not result.skipped_reason:
                         status_label = "ok" if result.ok else f"failed: {result.error}"
+                        usage = " ".join(f"{field}={count}" for field, count in (result.token_usage or {}).items())
                         _append_log(
                             log_path,
                             f"{name}:{pool_quota.pool}: warmup model={result.model} "
-                            f"tokens={result.tokens_used} {status_label}",
+                            f"tokens={result.tokens_used} {status_label}" + (f" {usage}" if usage else ""),
                         )
 
             if not dry_run:
@@ -230,24 +233,12 @@ class QuotaRunner:
         if not pcfg.warmup_enabled:
             result.skipped_reason = "warmup_disabled"
             return result
-        if name == "codex" and pool == "codex":
-            target = None
-            prompt = general.warmup_prompt
-            estimate = 16_000
-        elif name == "antigravity" and pool in {"gemini", "3p"}:
-            tier = self.config.antigravity.warmup_tiers.get(pool, "low")
-            target = ANTIGRAVITY_OUTPUT_TOKENS[tier]
-            sections = {"low": 5, "medium": 15, "high": 45}[tier]
-            prompt = (
-                f"Write a standalone guide to the ecosystems of rivers, about {target:,} output "
-                f"tokens long. Write {sections} numbered sections with explanations and examples. "
-                "Write the guide itself in one response, using text only and no tools, files, "
-                "code execution, or delegation. Stop after the guide."
-            )
-            estimate = 30_000 + target
-        else:
+        if (name, pool) not in {("codex", "codex"), ("antigravity", "gemini"), ("antigravity", "3p")}:
             result.skipped_reason = "unsupported_warmup_pool"
             return result
+        tier = self.config.pool_warmup_tier(name, pool)
+        target = OUTPUT_TOKENS[tier]
+        estimate = (16_000 if name == "codex" else 30_000) + target
         result.target_output_tokens = target
         switches = self.config.pool_window_switches(name, pool)
         targets = {
@@ -281,12 +272,11 @@ class QuotaRunner:
             if result.skipped_reason:
                 return result
 
-        attempt_size = target or 1
-        if all(window.get("attempted_output_tokens", 0) >= attempt_size for window in targets.values()):
+        if all(window.get("attempted_output_tokens", 0) >= target for window in targets.values()):
             result.skipped_reason = "awaiting_reset_confirmation"
             return result
         entries = state["token_usage"]
-        result.skipped_reason = check_token_budget(entries, started_at, estimate)
+        result.skipped_reason = check_token_budget(entries, key, started_at, estimate)
         if result.skipped_reason:
             return result
 
@@ -296,7 +286,7 @@ class QuotaRunner:
             result.skipped_reason = "dry_run"
             if result.ok:
                 result.detail = f"estimated budget {estimate:,} tokens"
-                entries.append({"timestamp": started_at, "tokens": estimate})
+                entries.append({"pool_key": key, "timestamp": started_at, "tokens": estimate})
             return result
 
         affected = {
@@ -307,16 +297,17 @@ class QuotaRunner:
         }
         previous_attempts = {k: w.get("attempted_output_tokens", 0) for k, w in affected.items()}
         for window in affected.values():
-            window["attempted_output_tokens"] = max(attempt_size, window.get("attempted_output_tokens", 0))
+            window["attempted_output_tokens"] = max(target, window.get("attempted_output_tokens", 0))
         # Persist the attempt and uncertainty before launching. A crash before the
         # final measurement leaves both the duplicate guard and the hold in place.
         entry = {
+            "pool_key": key,
             "timestamp": started_at + pcfg.warmup_timeout_seconds + 45,
             "tokens": UNKNOWN_REQUEST_TOKENS,
         }
         entries.append(entry)
         self.store.save(state)
-        result = adapter.warmup(pool, prompt)
+        result = adapter.warmup(pool, build_translation_prompt(tier))
         result.target_output_tokens = target
         finished_at = int(time.time()) if now is None else now
         if not result.triggered:
@@ -326,11 +317,11 @@ class QuotaRunner:
         else:
             entry["timestamp"] = finished_at
             if result.tokens_used is None:
-                detail = "token usage unavailable, weekly budget held"
+                detail = "token usage unavailable, weekly budget held for this pool"
                 result.detail = f"{result.detail}, {detail}" if result.detail else detail
             else:
                 entry["tokens"] = result.tokens_used
-                overrun = check_token_budget(entries, started_at)
+                overrun = check_token_budget(entries, key, started_at)
                 if overrun:
                     result.ok = False
                     result.error = f"Warm-up exceeded the {overrun}"

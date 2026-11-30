@@ -12,7 +12,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from quota_keeper.config import AntigravityConfig, AppConfig, CodexConfig, GeneralConfig
 from quota_keeper.models import PoolQuota, ProviderReport, WarmupResult, WindowStatus
 from quota_keeper.runner import QuotaRunner
-from quota_keeper.state import RunLock, StateStore, check_throttle
+from quota_keeper.state import RunLock, StateStore, check_throttle, check_token_budget
+from quota_keeper.warmup import build_translation_prompt
 
 
 class FakeAdapter:
@@ -139,7 +140,7 @@ class StateAndRunnerTests(unittest.TestCase):
             # 2. Real run triggers 3p once
             real = runner.run_check(dry_run=False, now=self.now)
             self.assertEqual([pool for pool, _ in agy_fake.warmup_calls], ["3p"])
-            self.assertIn("1,000 output tokens", agy_fake.warmup_calls[0][1])
+            self.assertIn("Output exactly 24 lines", agy_fake.warmup_calls[0][1])
             self.assertEqual(len(real.warmups), 1)
             self.assertTrue(real.warmups[0].triggered)
             self.assertTrue(real.warmups[0].ok)
@@ -168,6 +169,32 @@ class StateAndRunnerTests(unittest.TestCase):
             self.assertEqual(len(agy_fake.warmup_calls), 1)
             poll_short_window(self.now + 18000, 0, 1)
             self.assertEqual(len(agy_fake.warmup_calls), 2)
+
+    def test_moving_full_reset_supersedes_stale_active_deadline(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg = AppConfig(
+                general=GeneralConfig(allow_unbounded_warmups=True),
+                codex=CodexConfig(enabled=False),
+            )
+            pool = PoolQuota("gemini", [])
+            agy = FakeAdapter("antigravity", ProviderReport("antigravity", True, self.now, pools=[pool]))
+            runner = QuotaRunner(cfg, Path(td) / "state.json", antigravity_provider=agy)
+
+            def poll(elapsed: int, remaining: int, *, force: bool = False):
+                now = self.now + elapsed
+                pool.windows = [WindowStatus("5h", 18_000, 1, 0, now + remaining, remaining)]
+                return runner.run_check(now=now, force=force)
+
+            self.assertEqual(poll(0, 16_140).warmups, [])
+            unconfirmed = poll(300, 17_997)
+            self.assertEqual(pool.windows[0].idle_reason, "reset_time_unconfirmed")
+            self.assertEqual(unconfirmed.warmups, [])
+
+            confirmed = poll(600, 17_997)
+            self.assertTrue(confirmed.warmups[0].triggered, confirmed.warmups[0].skipped_reason)
+            still_idle = poll(900, 17_997, force=True)
+            self.assertEqual(still_idle.warmups[0].skipped_reason, "awaiting_reset_confirmation")
+            self.assertEqual([name for name, _ in agy.warmup_calls], ["gemini"])
 
     def test_window_switches_and_selected_tier(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -200,10 +227,32 @@ class StateAndRunnerTests(unittest.TestCase):
             result = runner.run_check(now=self.now)
             self.assertEqual(result.warmups[-1].target_output_tokens, 20_000)
             self.assertEqual([pool for pool, _ in agy.warmup_calls], ["3p"])
-            self.assertIn("20,000 output tokens", agy.warmup_calls[0][1])
+            self.assertIn("Output exactly 480 lines", agy.warmup_calls[0][1])
             self.assertEqual(codex.warmup_calls, [])
 
-    def test_budgets_are_shared_across_providers_and_survive_unknown_usage(self) -> None:
+    def test_every_pool_uses_the_same_translation_for_the_same_tier(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            def report(provider: str, *pools: str) -> ProviderReport:
+                return ProviderReport(provider, True, self.now, pools=[
+                    PoolQuota(pool, [WindowStatus("5h", 18000, 1, 0, 0, 0)])
+                    for pool in pools
+                ])
+
+            cfg = AppConfig(general=GeneralConfig(allow_unbounded_warmups=True),
+                            codex=CodexConfig(warmup_tier="medium"),
+                            antigravity=AntigravityConfig(warmup_tiers={"gemini": "medium", "3p": "medium"}))
+            codex = FakeAdapter("codex", report("codex", "codex"))
+            agy = FakeAdapter("antigravity", report("antigravity", "gemini", "3p"))
+            result = QuotaRunner(cfg, Path(td) / "state.json", codex, agy).run_check(now=self.now)
+
+            prompt = build_translation_prompt("medium")
+            self.assertIn("English public transport notices into natural Simplified Chinese", prompt)
+            self.assertIn("Output exactly 120 lines", prompt)
+            self.assertEqual(codex.warmup_calls, [("codex", prompt)])
+            self.assertEqual(agy.warmup_calls, [("gemini", prompt), ("3p", prompt)])
+            self.assertEqual([r.target_output_tokens for r in result.warmups], [5000, 5000, 5000])
+
+    def test_budgets_are_independent_and_unknown_usage_holds_only_the_request_pool(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             state_path = Path(td) / "state.json"
             cfg = AppConfig(general=GeneralConfig(allow_unbounded_warmups=True))
@@ -214,20 +263,32 @@ class StateAndRunnerTests(unittest.TestCase):
 
             codex = idle_provider("codex", "codex")
             codex.tokens_used = 22_000
-            agy = idle_provider("antigravity", "gemini")
-            runner = QuotaRunner(cfg, state_path, codex, agy)
-            first = runner.run_check(force=True, now=self.now)
-            self.assertIn("5h token budget", first.warmups[-1].skipped_reason)
-            self.assertEqual(agy.warmup_calls, [])
+            third_party = idle_provider("antigravity", "3p")
+            third_party.tokens_used = None
+            runner = QuotaRunner(cfg, state_path, codex, third_party)
+            first = runner.run_check(now=self.now)
+            self.assertTrue(all(result.triggered for result in first.warmups))
 
-            agy.tokens_used = None
-            second = runner.run_check(force=True, now=self.now + 18_000)
-            self.assertTrue(second.warmups[-1].triggered)
-            restarted = QuotaRunner(cfg, state_path, codex, idle_provider("antigravity", "3p"))
-            third = restarted.run_check(force=True, now=self.now + 36_000)
-            self.assertIn("weekly token budget", third.warmups[-1].skipped_reason)
-            fourth = restarted.run_check(force=True, now=self.now + 18_000 + 604_800)
-            self.assertTrue(fourth.warmups[-1].triggered)
+            gemini = idle_provider("antigravity", "gemini")
+            restarted = QuotaRunner(cfg, state_path, codex, gemini)
+            second = restarted.run_check(provider_filter="antigravity", now=self.now + 300)
+            self.assertTrue(second.warmups[0].triggered)
+            entries = StateStore(state_path).load(strict=True)["token_usage"]
+            self.assertEqual({entry["pool_key"]: entry["tokens"] for entry in entries}, {
+                "codex:codex": 22_000, "antigravity:3p": 100_000, "antigravity:gemini": 1_000,
+            })
+            self.assertIn("5h token budget", check_token_budget(entries, "antigravity:3p", self.now + 300, 31_000))
+            self.assertIn("weekly token budget", check_token_budget(entries, "antigravity:3p", self.now + 36_000, 31_000))
+            self.assertIsNone(check_token_budget(entries, "antigravity:3p", self.now + 604_800, 31_000))
+
+    def test_legacy_unattributed_usage_still_counts_toward_budgets(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            store = StateStore(Path(td) / "state.json")
+            legacy = store.empty_state()
+            legacy["token_usage"] = [{"timestamp": self.now, "tokens": 34_546}]
+            store.save(legacy)
+            entries = store.load(strict=True)["token_usage"]
+            self.assertIn("5h token budget", check_token_budget(entries, "antigravity:gemini", self.now, 31_000))
 
     def test_interrupted_request_keeps_budget_and_duplicate_guard(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -248,7 +309,8 @@ class StateAndRunnerTests(unittest.TestCase):
                 runner.run_check(now=self.now)
             state = StateStore(state_path).load(strict=True)
             self.assertEqual(state["token_usage"][0]["tokens"], 100_000)
-            self.assertEqual(state["windows"]["codex:codex:5h"]["attempted_output_tokens"], 1)
+            self.assertEqual(state["token_usage"][0]["pool_key"], "codex:codex")
+            self.assertEqual(state["windows"]["codex:codex:5h"]["attempted_output_tokens"], 1_000)
 
 
 if __name__ == "__main__":

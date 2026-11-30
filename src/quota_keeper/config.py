@@ -10,7 +10,8 @@ from math import isfinite
 from pathlib import Path
 from typing import Any
 
-ANTIGRAVITY_OUTPUT_TOKENS = {"low": 1_000, "medium": 5_000, "high": 20_000}
+from quota_keeper.warmup import OUTPUT_TOKENS
+
 WINDOW_SECONDS = {"5h": 18_000, "weekly": 604_800}
 
 _CONFIG_TEMPLATE = """\
@@ -37,9 +38,6 @@ full_remaining_threshold = 0.999
 full_window_tolerance_seconds = 60
 full_weekly_tolerance_seconds = 300
 
-# Minimal prompt sent when a full/unstarted window needs to start its reset clock.
-warmup_prompt = "Reply with OK only."
-
 # The current provider CLIs cannot cap total tokens before generation.
 # Enable only if you accept per-request overrun risk with local budget accounting.
 allow_unbounded_warmups = false
@@ -54,6 +52,8 @@ binary = ""
 query_timeout_seconds = 20
 warmup_enabled = true
 warmup_timeout_seconds = 90
+# Translation tier: low = 1,000, medium = 5,000, high = 20,000 target output tokens.
+warmup_tier = "low"
 # Optional model slug (e.g., "gpt-5.6-luna"); empty uses Codex default.
 model = ""
 # Rate-limit buckets to track (use ["*"] to track all returned limit IDs).
@@ -106,7 +106,6 @@ class GeneralConfig:
     full_remaining_threshold: float = 0.999
     full_window_tolerance_seconds: int = 60
     full_weekly_tolerance_seconds: int = 300
-    warmup_prompt: str = "Reply with OK only."
     allow_unbounded_warmups: bool = False
     log_file: str = ""
 
@@ -122,6 +121,7 @@ class CodexConfig:
     limit_ids: list[str] = field(default_factory=lambda: ["codex"])
     extra_exec_args: list[str] = field(default_factory=list)
     warmup_windows: dict[str, bool] = field(default_factory=dict)
+    warmup_tier: str = "low"
 
 
 @dataclass
@@ -153,6 +153,11 @@ class AppConfig:
         else:
             overrides = self.antigravity.warmup_windows.get(pool, {})
         return {name: overrides.get(name, True) for name in WINDOW_SECONDS}
+
+    def pool_warmup_tier(self, provider: str, pool: str) -> str:
+        if provider == "codex":
+            return self.codex.warmup_tier
+        return self.antigravity.warmup_tiers.get(pool, "low")
 
 
 def get_config_path(override: str | Path | None = None) -> Path:
@@ -285,7 +290,6 @@ def _coerce_general(raw: dict[str, Any]) -> GeneralConfig:
         full_weekly_tolerance_seconds=max(
             0, int(raw.get("full_weekly_tolerance_seconds", defaults.full_weekly_tolerance_seconds))
         ),
-        warmup_prompt=str(raw.get("warmup_prompt", defaults.warmup_prompt)),
         allow_unbounded_warmups=allow_unbounded,
         log_file=str(raw.get("log_file", defaults.log_file)),
     )
@@ -303,6 +307,9 @@ def _coerce_codex(raw: dict[str, Any]) -> CodexConfig:
     defaults = CodexConfig()
     limit_ids = raw.get("limit_ids", defaults.limit_ids)
     extra_args = raw.get("extra_exec_args", defaults.extra_exec_args)
+    tier = raw.get("warmup_tier", defaults.warmup_tier)
+    if not isinstance(tier, str) or tier not in OUTPUT_TOKENS:
+        raise ValueError("codex.warmup_tier must be low, medium or high")
     return CodexConfig(
         enabled=bool(raw.get("enabled", defaults.enabled)),
         binary=str(raw.get("binary", defaults.binary)),
@@ -319,6 +326,7 @@ def _coerce_codex(raw: dict[str, Any]) -> CodexConfig:
             [str(x) for x in extra_args] if isinstance(extra_args, list) else defaults.extra_exec_args
         ),
         warmup_windows=_window_switches(raw.get("warmup_windows", {}), "codex.warmup_windows"),
+        warmup_tier=tier,
     )
 
 
@@ -335,7 +343,7 @@ def _coerce_antigravity(raw: dict[str, Any]) -> AntigravityConfig:
         raise ValueError("antigravity.warmup_windows must contain only gemini and 3p tables")
     tiers = raw.get("warmup_tiers", {})
     if not isinstance(tiers, dict) or any(
-        k not in {"gemini", "3p"} or not isinstance(v, str) or v not in ANTIGRAVITY_OUTPUT_TOKENS
+        k not in {"gemini", "3p"} or not isinstance(v, str) or v not in OUTPUT_TOKENS
         for k, v in tiers.items()
     ):
         raise ValueError("antigravity.warmup_tiers must specify low, medium or high for gemini or 3p")

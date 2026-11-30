@@ -8,7 +8,7 @@
 
 | 额度池 | 5 小时开关 | 周额度开关 | 预热任务 |
 | --- | --- | --- | --- |
-| Codex | `5h` | `weekly` | 简短回复 |
+| Codex | `5h` | `weekly` | 约 1K、5K 或 20K 输出 Token |
 | Antigravity Gemini | `5h` | `weekly` | 约 1K、5K 或 20K 输出 Token |
 | Antigravity 第三方模型（`3p`） | `5h` | `weekly` | 约 1K、5K 或 20K 输出 Token |
 
@@ -42,6 +42,9 @@ quota-keeper status
 编辑 `~/.config/quota-keeper/config.toml` 中的对应段落。自定义路径以 `quota-keeper config` 显示的结果为准。[完整配置示例](config.example.toml)
 
 ```toml
+[codex]
+warmup_tier = "low"
+
 [codex.warmup_windows]
 5h = true
 weekly = true
@@ -59,9 +62,9 @@ gemini = "low"
 3p = "low"
 ```
 
-设为 `false` 可关闭该窗口单独触发预热的能力。它仍可查询，也可能受同池另一个窗口触发的请求影响。Antigravity 可分别用 `low`、`medium`、`high` 请求约 1,000、5,000、20,000 个输出 Token，实际输出长度由模型决定。
+设为 `false` 可关闭该窗口单独触发预热的能力。它仍可查询，也可能受同池另一个窗口触发的请求影响。三个额度池在同一档位翻译相同的英文公交公告，统一输出简体中文。`low`、`medium`、`high` 分别要求输出 24、120、480 条完整的带编号译文，对应约 1,000、5,000、20,000 个输出 Token。旧版 Codex 配置默认使用 `low`，统一任务取代了 `general.warmup_prompt`。
 
-如果能接受单次请求超出估算，在 `[general]` 中设置 `allow_unbounded_warmups = true`。工具会合并统计两个服务的预热用量，检查**最近 5 小时 50,000 Token** 和**最近 7 天 100,000 Token** 两条滚动预算。发起请求前检查估算用量，结束后按报告扣账。请求中断或缺少用量报告时，锁住整周预算。
+如果能接受单次请求超出估算，在 `[general]` 中设置 `allow_unbounded_warmups = true`。每个额度池独立计算**最近 5 小时 50,000 Token** 和**最近 7 天 100,000 Token** 两条滚动预算。输出目标控制译文长度，预算则按整次请求预估并在结束后根据报告记账，计入输入、输出以及 Antigravity 报告的缓存读取和思考。请求中断或缺少用量报告时，锁住该额度池的整周预算。旧版无法归属到具体额度池的记录在到期前计入每个池。
 
 先演练，再启动定时检查：
 

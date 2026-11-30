@@ -47,6 +47,7 @@ class ConfigDiscoveryTests(unittest.TestCase):
             cfg_path.write_text(
                 '[general]\ninterval_minutes = 10\ncooldown_seconds = 1200\n'
                 'allow_unbounded_warmups = true\n'
+                '[codex]\nwarmup_tier = "medium"\n'
                 '[codex.warmup_windows]\n5h = false\nweekly = true\n'
                 '[antigravity]\npools = ["gemini"]\n'
                 '[antigravity.pool_models]\ngemini = "gemini-3.8-flash-low"\n'
@@ -61,6 +62,7 @@ class ConfigDiscoveryTests(unittest.TestCase):
             self.assertEqual(cfg.antigravity.pools, ["gemini"])
             self.assertEqual(cfg.antigravity.pool_models["gemini"], "gemini-3.8-flash-low")
             self.assertTrue(cfg.general.allow_unbounded_warmups)
+            self.assertEqual(cfg.codex.warmup_tier, "medium")
             self.assertEqual(cfg.codex.warmup_windows, {"5h": False, "weekly": True})
             self.assertEqual(cfg.antigravity.warmup_windows, {
                 "gemini": {"5h": True, "weekly": False}, "3p": {"5h": False, "weekly": True},
@@ -288,6 +290,10 @@ time.sleep(2)
         self.assertTrue(res.ok)
         self.assertEqual(res.model, "claude-sonnet-5-5-low")
         self.assertEqual(res.tokens_used, 15800)
+        self.assertEqual(res.token_usage, {
+            "input_tokens": 10_200, "output_tokens": 400, "thinking_tokens": 200,
+            "cache_read_tokens": 5_000, "total_tokens": 10_600,
+        })
         self.assertIn("cleaned conversation", res.detail or "")
         self.assertEqual(len(calls), 2)
         self.assertIn("--disable-slash-commands", calls[0])

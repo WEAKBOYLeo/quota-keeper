@@ -73,6 +73,7 @@ class StateStore:
                 not isinstance(entry, dict)
                 or type(entry.get("tokens")) is not int or entry["tokens"] <= 0
                 or type(entry.get("timestamp")) is not int or entry["timestamp"] <= 0
+                or ("pool_key" in entry and (not isinstance(entry["pool_key"], str) or not entry["pool_key"]))
                 for entry in entries
             ):
                 raise ValueError("invalid token usage ledger")
@@ -122,11 +123,12 @@ class StateStore:
             raise
 
 
-def check_token_budget(entries: list[dict[str, int]], now: int, needed: int = 0) -> str | None:
-    """Check local aggregate spend over both rolling periods."""
+def check_token_budget(entries: list[dict[str, Any]], pool_key: str, now: int, needed: int = 0) -> str | None:
+    """Check both rolling budgets for a pool, retaining unattributed legacy spend."""
+    pool_entries = [entry for entry in entries if entry.get("pool_key") in (None, pool_key)]
     for name, limit in TOKEN_LIMITS.items():
         cutoff = now - WINDOW_SECONDS[name]
-        spent = sum(entry["tokens"] for entry in entries if entry["timestamp"] > cutoff)
+        spent = sum(entry["tokens"] for entry in pool_entries if entry["timestamp"] > cutoff)
         if spent + needed > limit:
             return f"{name} token budget ({spent:,} used + {needed:,} requested / {limit:,})"
     return None

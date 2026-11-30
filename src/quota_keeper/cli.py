@@ -13,7 +13,6 @@ from typing import Any
 
 from quota_keeper import __version__
 from quota_keeper.config import (
-    ANTIGRAVITY_OUTPUT_TOKENS,
     AppConfig,
     find_binary,
     get_config_path,
@@ -37,6 +36,7 @@ from quota_keeper.scheduler import (
     uninstall_schedule,
 )
 from quota_keeper.state import TOKEN_LIMITS
+from quota_keeper.warmup import OUTPUT_TOKENS
 
 
 _SKIP_MESSAGES = {
@@ -149,7 +149,14 @@ def format_summary_table(summary: RunSummary) -> str:
         lines.append(label)
         for w in summary.warmups:
             target = f" [target {w.target_output_tokens:,} output tokens]" if w.target_output_tokens else ""
-            usage = f" [{w.tokens_used:,} tokens used]" if w.tokens_used is not None else ""
+            usage = f" [{w.tokens_used:,} tokens counted toward budget]" if w.tokens_used is not None else ""
+            if w.token_usage:
+                usage += " [" + ", ".join(
+                    f"{w.token_usage[key]:,} {label}" for key, label in (
+                        ("input_tokens", "input"), ("output_tokens", "output"),
+                        ("thinking_tokens", "thinking"), ("cache_read_tokens", "cache read"),
+                    )
+                ) + "]"
             if w.skipped_reason:
                 reason = _SKIP_MESSAGES.get(w.skipped_reason, w.skipped_reason)
                 description = ", ".join(part for part in (w.model, w.detail) if part)
@@ -179,7 +186,7 @@ def _show_config(cfg: AppConfig, state_path: Path, *, as_json: bool) -> None:
     pools = []
     for provider, pool in (("codex", "codex"), ("antigravity", "gemini"), ("antigravity", "3p")):
         pcfg = cfg.codex if provider == "codex" else cfg.antigravity
-        tier = cfg.antigravity.warmup_tiers.get(pool, "low") if provider == "antigravity" else None
+        tier = cfg.pool_warmup_tier(provider, pool)
         pools.append({
             "provider": provider,
             "pool": pool,
@@ -187,7 +194,7 @@ def _show_config(cfg: AppConfig, state_path: Path, *, as_json: bool) -> None:
             "provider_warmup_enabled": pcfg.warmup_enabled,
             "warmup_windows": cfg.pool_window_switches(provider, pool),
             "tier": tier,
-            "target_output_tokens": ANTIGRAVITY_OUTPUT_TOKENS.get(tier) if tier else None,
+            "target_output_tokens": OUTPUT_TOKENS[tier],
         })
 
     config_path = cfg.config_path or get_config_path()
@@ -200,6 +207,7 @@ def _show_config(cfg: AppConfig, state_path: Path, *, as_json: bool) -> None:
             "state_path": str(state_path),
             "allow_unbounded_warmups": allow_unbounded,
             "token_limits": TOKEN_LIMITS,
+            "token_limit_scope": "pool",
             "pools": pools,
         }, indent=2))
         return
@@ -208,7 +216,7 @@ def _show_config(cfg: AppConfig, state_path: Path, *, as_json: bool) -> None:
     print(f"State:  {state_path}")
     mode = "estimate before sending, account for usage afterward" if allow_unbounded else "strict, warm-ups blocked"
     print(f"Warm-up policy: {mode}")
-    print(f"Token budgets: {TOKEN_LIMITS['5h']:,} per 5 hours, {TOKEN_LIMITS['weekly']:,} per week")
+    print(f"Token budgets per pool: {TOKEN_LIMITS['5h']:,} per 5 hours, {TOKEN_LIMITS['weekly']:,} per week")
     for entry in pools:
         label = f"{entry['provider']}:{entry['pool']}"
         windows = ", ".join(f"{window}={'on' if enabled else 'off'}" for window, enabled in entry["warmup_windows"].items())
@@ -216,8 +224,7 @@ def _show_config(cfg: AppConfig, state_path: Path, *, as_json: bool) -> None:
             windows = f"provider disabled ({windows})"
         elif not entry["provider_warmup_enabled"]:
             windows = f"provider warm-up disabled ({windows})"
-        if entry["tier"]:
-            windows += f", {entry['tier']} tier ({entry['target_output_tokens']:,} output tokens)"
+        windows += f", {entry['tier']} tier ({entry['target_output_tokens']:,} output tokens)"
         print(f"  {label:<20} {windows}")
 
 
