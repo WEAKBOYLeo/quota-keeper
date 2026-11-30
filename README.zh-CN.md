@@ -37,7 +37,7 @@ uv tool install .
 
 或从 GitHub 直接安装：
 ```bash
-uv tool install git+https://github.com/<your-org>/quota-keeper.git
+uv tool install git+https://github.com/WEAKBOYLeo/quota-keeper.git
 ```
 
 ### 方式二：`pipx` 或 `pip` 安装
@@ -51,7 +51,7 @@ python3 -m pip install --user .
 ### 方式三：一键安装脚本
 
 ```bash
-git clone https://github.com/<your-org>/quota-keeper.git
+git clone https://github.com/WEAKBOYLeo/quota-keeper.git
 cd quota-keeper
 ./install.sh              # 安装 CLI
 ./install.sh --schedule   # 安装 CLI 并启用每 5 分钟后台定时任务

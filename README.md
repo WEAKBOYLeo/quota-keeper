@@ -37,7 +37,7 @@ uv tool install .
 
 Directly from GitHub:
 ```bash
-uv tool install git+https://github.com/<your-org>/quota-keeper.git
+uv tool install git+https://github.com/WEAKBOYLeo/quota-keeper.git
 ```
 
 ### Option 2: `pipx` or `pip`
@@ -51,7 +51,7 @@ python3 -m pip install --user .
 ### Option 3: One-step installer script
 
 ```bash
-git clone https://github.com/<your-org>/quota-keeper.git
+git clone https://github.com/WEAKBOYLeo/quota-keeper.git
 cd quota-keeper
 ./install.sh              # installs CLI via uv / pipx / pip
 ./install.sh --schedule   # also installs and starts the 5-minute background timer

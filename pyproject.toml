@@ -32,6 +32,11 @@ dependencies = []
 [project.scripts]
 quota-keeper = "quota_keeper.cli:main"
 
+[project.urls]
+Homepage = "https://github.com/WEAKBOYLeo/quota-keeper"
+Repository = "https://github.com/WEAKBOYLeo/quota-keeper"
+Issues = "https://github.com/WEAKBOYLeo/quota-keeper/issues"
+
 [tool.hatch.build.targets.wheel]
 packages = ["src/quota_keeper"]
 
