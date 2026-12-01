@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import shlex
 import sys
 import time
@@ -14,6 +15,7 @@ from typing import Any
 from quota_keeper import __version__
 from quota_keeper.config import (
     AppConfig,
+    WARMUP_POOLS,
     find_binary,
     get_config_path,
     get_log_path,
@@ -21,6 +23,7 @@ from quota_keeper.config import (
     load_config,
     write_default_config,
 )
+from quota_keeper.detector import FULL_QUOTA_ATTEMPTED, FULL_QUOTA_READY
 from quota_keeper.models import RunSummary, WindowStatus
 from quota_keeper.providers.antigravity import AntigravityProvider, select_model_for_pool
 from quota_keeper.providers.codex import CodexProvider
@@ -35,8 +38,8 @@ from quota_keeper.scheduler import (
     status_schedule,
     uninstall_schedule,
 )
-from quota_keeper.state import TOKEN_LIMITS
-from quota_keeper.warmup import OUTPUT_TOKENS
+from quota_keeper.state import NEXT_REFRESH, TOKEN_LIMITS
+from quota_keeper.warmup import STANDARD_INPUT_TOKENS, STANDARD_OUTPUT_TOKENS, STANDARD_TIER
 
 
 _SKIP_MESSAGES = {
@@ -46,6 +49,7 @@ _SKIP_MESSAGES = {
     "window_warmup_disabled": "no idle window has warm-up enabled",
     "warmup_disabled": "warm-up is disabled for this provider",
     "pool_quota_exhausted": "a quota window for this pool is exhausted",
+    "pool_quota_unavailable": "no quota window for this pool is available",
     "unsupported_warmup_pool": "this pool is available for monitoring only",
 }
 
@@ -81,6 +85,10 @@ def _format_reset(window: WindowStatus, now: int) -> str:
 def _format_state(window: WindowStatus) -> str:
     if window.disabled:
         return "DISABLED"
+    if window.idle_reason == FULL_QUOTA_READY:
+        return "READY (FULL)"
+    if window.idle_reason == FULL_QUOTA_ATTEMPTED:
+        return "ATTEMPTED (FULL)"
     if window.idle:
         return f"IDLE (FULL: {window.idle_reason})"
     if window.idle_reason:
@@ -149,13 +157,16 @@ def format_summary_table(summary: RunSummary) -> str:
         lines.append(label)
         for w in summary.warmups:
             target = f" [target {w.target_output_tokens:,} output tokens]" if w.target_output_tokens else ""
+            if w.target_input_tokens is not None:
+                target += f" [about {w.target_input_tokens:,} prompt tokens]"
             usage = f" [{w.tokens_used:,} tokens counted toward budget]" if w.tokens_used is not None else ""
             if w.token_usage:
                 usage += " [" + ", ".join(
                     f"{w.token_usage[key]:,} {label}" for key, label in (
                         ("input_tokens", "input"), ("output_tokens", "output"),
                         ("thinking_tokens", "thinking"), ("cache_read_tokens", "cache read"),
-                    )
+                        ("reasoning_output_tokens", "reasoning output"), ("cached_input_tokens", "cached input"),
+                    ) if key in w.token_usage
                 ) + "]"
             if w.skipped_reason:
                 reason = _SKIP_MESSAGES.get(w.skipped_reason, w.skipped_reason)
@@ -186,18 +197,19 @@ def _show_config(cfg: AppConfig, state_path: Path, *, as_json: bool) -> None:
     pools = []
     for provider, pool in (("codex", "codex"), ("antigravity", "gemini"), ("antigravity", "3p")):
         pcfg = cfg.codex if provider == "codex" else cfg.antigravity
-        tier = cfg.pool_warmup_tier(provider, pool)
         pools.append({
             "provider": provider,
             "pool": pool,
             "provider_enabled": pcfg.enabled,
             "provider_warmup_enabled": pcfg.warmup_enabled,
             "warmup_windows": cfg.pool_window_switches(provider, pool),
-            "tier": tier,
-            "target_output_tokens": OUTPUT_TOKENS[tier],
+            "tier": STANDARD_TIER,
+            "target_output_tokens": STANDARD_OUTPUT_TOKENS,
+            "target_input_tokens": STANDARD_INPUT_TOKENS,
         })
 
     config_path = cfg.config_path or get_config_path()
+    log_path = get_log_path(cfg, state_path)
     has_config = config_path.is_file()
     allow_unbounded = cfg.general.allow_unbounded_warmups
     if as_json:
@@ -205,6 +217,9 @@ def _show_config(cfg: AppConfig, state_path: Path, *, as_json: bool) -> None:
             "config_path": str(config_path),
             "config_exists": has_config,
             "state_path": str(state_path),
+            "log_path": str(log_path),
+            "interval_minutes": cfg.general.interval_minutes,
+            "recheck_interval_minutes": cfg.general.recheck_interval_minutes,
             "allow_unbounded_warmups": allow_unbounded,
             "token_limits": TOKEN_LIMITS,
             "token_limit_scope": "pool",
@@ -214,8 +229,14 @@ def _show_config(cfg: AppConfig, state_path: Path, *, as_json: bool) -> None:
 
     print(f"Config: {config_path}" + ("" if has_config else " (using built-in defaults)"))
     print(f"State:  {state_path}")
+    print(f"Check history: {log_path}")
+    print(f"Schedule: every {cfg.general.interval_minutes}m on the clock, recheck every {cfg.general.recheck_interval_minutes}m after warm-up")
     mode = "estimate before sending, account for usage afterward" if allow_unbounded else "strict, warm-ups blocked"
     print(f"Warm-up policy: {mode}")
+    print(
+        f"Warm-up task: {STANDARD_TIER} (about {STANDARD_INPUT_TOKENS} prompt tokens, "
+        f"{STANDARD_OUTPUT_TOKENS} target output tokens)"
+    )
     print(f"Token budgets per pool: {TOKEN_LIMITS['5h']:,} per 5 hours, {TOKEN_LIMITS['weekly']:,} per week")
     for entry in pools:
         label = f"{entry['provider']}:{entry['pool']}"
@@ -224,7 +245,6 @@ def _show_config(cfg: AppConfig, state_path: Path, *, as_json: bool) -> None:
             windows = f"provider disabled ({windows})"
         elif not entry["provider_warmup_enabled"]:
             windows = f"provider warm-up disabled ({windows})"
-        windows += f", {entry['tier']} tier ({entry['target_output_tokens']:,} output tokens)"
         print(f"  {label:<20} {windows}")
 
 
@@ -361,11 +381,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_check.add_argument("--dry-run", action="store_true", help="Detect idle windows without executing warm-ups")
     p_check.add_argument("--force", action="store_true", help="Bypass cooldown and failure backoff checks")
     p_check.add_argument("--json", action="store_true", help="Print JSON output")
+    p_check.add_argument("--scheduled-interval", type=int, help=argparse.SUPPRESS)
+
+    p_refresh = subparsers.add_parser(
+        "refresh", parents=[common], help="Schedule one warm-up for a quota pool",
+    )
+    p_refresh.add_argument("mode", nargs="?", choices=(NEXT_REFRESH,), help="Wait for the next available 5h window")
+    p_refresh.add_argument("--provider", choices=tuple(WARMUP_POOLS), required=True)
+    p_refresh.add_argument("--pool", help="codex (default for Codex), gemini, or 3p")
+    p_refresh.add_argument("--hours", type=float, help="Hours from now (e.g. 2.5)")
 
     p_watch = subparsers.add_parser(
-        "watch", parents=[common], help="Poll quotas repeatedly on a fixed interval"
+        "watch", parents=[common], help="Poll quotas on the configured schedule"
     )
-    p_watch.add_argument("--interval", type=int, help="Polling interval in seconds (default: config interval_minutes * 60)")
+    p_watch.add_argument("--interval", type=int, help="Override the schedule with a fixed polling interval in seconds")
     p_watch.add_argument(
         "--provider", choices=("all", "codex", "antigravity"), default="all"
     )
@@ -463,6 +492,34 @@ def main(argv: list[str] | None = None) -> int:
 
     runner = QuotaRunner(config=cfg, state_path=state_path)
 
+    if args.command == "refresh":
+        pool = args.pool or ("codex" if args.provider == "codex" else None)
+        if pool not in WARMUP_POOLS[args.provider]:
+            parser.error(f"refresh --provider {args.provider} requires a pool from: "
+                         f"{', '.join(WARMUP_POOLS[args.provider])}")
+        if (args.mode is None) == (args.hours is None):
+            parser.error("refresh requires exactly one of 'next' or '--hours'")
+        if args.mode == NEXT_REFRESH:
+            due_at = NEXT_REFRESH
+            when = "when the 5h window is next available"
+        else:
+            try:
+                if not math.isfinite(args.hours) or args.hours <= 0:
+                    raise ValueError
+                due_at = math.ceil(time.time() + args.hours * 3600)
+                stamp = datetime.fromtimestamp(due_at).astimezone().isoformat(sep=" ", timespec="seconds")
+                when = f"at {stamp}"
+            except (OverflowError, OSError, ValueError):
+                parser.error("refresh --hours must be a positive number within the supported date range")
+        try:
+            replaced = runner.schedule_refresh(args.provider, pool, due_at)
+        except (OSError, RuntimeError, ValueError) as exc:
+            print(f"Error scheduling refresh: {exc}", file=sys.stderr)
+            return 1
+        action = "Rescheduled" if replaced else "Scheduled"
+        print(f"{action} one warm-up for {args.provider}:{pool} {when}.")
+        return 0
+
     if args.command == "status":
         summary = runner.run_status(provider_filter=args.provider, pool_filter=args.pool)
         if args.json:
@@ -472,12 +529,16 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if summary.ok else 1
 
     if args.command == "check":
+        scheduled = args.scheduled_interval
         summary = runner.run_check(
             dry_run=args.dry_run,
             force=args.force,
             provider_filter=args.provider,
             pool_filter=args.pool,
+            scheduled_interval=max(1, scheduled) if scheduled is not None else None,
         )
+        if scheduled is not None and not (summary.reports or summary.warmups or summary.lock_skipped):
+            return 0
         if args.json:
             print(json.dumps(summary.to_dict(include_raw=verbose), indent=2))
         else:
@@ -485,11 +546,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if summary.ok else 1
 
     if args.command == "watch":
-        interval_secs = (
-            max(5, args.interval)
-            if args.interval is not None
-            else cfg.general.interval_minutes * 60
-        )
+        scheduled = cfg.general.interval_minutes if args.interval is None and not args.once else None
         try:
             while True:
                 summary = runner.run_check(
@@ -497,14 +554,16 @@ def main(argv: list[str] | None = None) -> int:
                     force=args.force,
                     provider_filter=args.provider,
                     pool_filter=args.pool,
+                    scheduled_interval=scheduled,
                 )
-                stamp = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S")
-                print(f"=== [{stamp}] ===")
-                print(format_summary_table(summary))
-                sys.stdout.flush()
+                if scheduled is None or summary.reports or summary.warmups or summary.lock_skipped:
+                    stamp = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S")
+                    print(f"=== [{stamp}] ===")
+                    print(format_summary_table(summary))
+                    sys.stdout.flush()
                 if args.once:
                     return 0 if summary.ok else 1
-                time.sleep(interval_secs)
+                time.sleep(60 - time.time() % 60 if scheduled is not None else max(5, args.interval))
         except KeyboardInterrupt:
             print("\nStopped.")
             return 0
@@ -559,7 +618,7 @@ def _handle_schedule(
         except Exception as exc:
             print(f"Error installing schedule: {exc}", file=sys.stderr)
             return 1
-        print(f"Installed {res['backend']} scheduler (every {res['interval_minutes']}m):")
+        print(f"Installed {res['backend']} scheduler (regular checks every {res['interval_minutes']}m on the clock):")
         for f in res["files"]:
             print(f"  - {f}")
         return 0

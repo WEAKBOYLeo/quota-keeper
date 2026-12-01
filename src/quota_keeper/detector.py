@@ -4,8 +4,12 @@ from __future__ import annotations
 
 from typing import Any
 
-from quota_keeper.config import GeneralConfig
+from quota_keeper.config import WINDOW_SECONDS, GeneralConfig
 from quota_keeper.models import PoolQuota, WindowStatus
+
+GEMINI_5H_KEY = "antigravity:gemini:5h"
+FULL_QUOTA_READY = "full_quota_ready"
+FULL_QUOTA_ATTEMPTED = "full_quota_attempted"
 
 
 def evaluate_window_idle(
@@ -82,6 +86,16 @@ def annotate_pool_windows(
     for window in pool_quota.windows:
         win_key = f"{provider}:{pool_quota.pool}:{window.name}"
         prev = prev_windows.get(win_key, {})
+        if win_key == GEMINI_5H_KEY and window.window_seconds == WINDOW_SECONDS["5h"]:
+            window.idle = False
+            window.idle_reason = None
+            if not window.disabled:
+                if window.remaining_fraction is None:
+                    window.idle_reason = "remaining_fraction_unknown"
+                elif window.remaining_fraction == 1.0:
+                    window.idle = not prev.get("attempted_output_tokens", 0)
+                    window.idle_reason = FULL_QUOTA_READY if window.idle else FULL_QUOTA_ATTEMPTED
+            continue
         prev_resets_at = prev.get("resets_at")
         prev_checked_at = prev.get("checked_at")
         idle, reason = evaluate_window_idle(

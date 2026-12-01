@@ -67,7 +67,7 @@ def resolve_exec_command(
 def render_systemd_units(exec_cmd: list[str], interval_minutes: int) -> tuple[str, str]:
     """Return `(service_text, timer_text)` for `systemd --user`."""
     interval = max(1, int(interval_minutes))
-    exec_line = shlex.join([*exec_cmd, "check"])
+    exec_line = shlex.join([*exec_cmd, "check", "--scheduled-interval", str(interval)])
     service_text = (
         "[Unit]\n"
         "Description=Quota Keeper - check Antigravity and Codex quotas\n"
@@ -80,11 +80,10 @@ def render_systemd_units(exec_cmd: list[str], interval_minutes: int) -> tuple[st
     )
     timer_text = (
         "[Unit]\n"
-        f"Description=Run Quota Keeper every {interval} minutes\n\n"
+        "Description=Check whether Quota Keeper is due each minute\n\n"
         "[Timer]\n"
-        "OnBootSec=1m\n"
-        f"OnUnitActiveSec={interval}m\n"
-        "AccuracySec=15s\n"
+        "OnCalendar=*-*-* *:*:00\n"
+        "AccuracySec=1s\n"
         "Persistent=true\n"
         f"Unit={SYSTEMD_SERVICE_NAME}\n\n"
         "[Install]\n"
@@ -97,8 +96,10 @@ def render_launchd_plist(
     exec_cmd: list[str], interval_minutes: int, log_dir: Path
 ) -> str:
     """Return XML plist contents for macOS `launchd`."""
-    interval_secs = max(60, int(interval_minutes) * 60)
-    args_xml = "\n".join(f"        <string>{_xml_escape(part)}</string>" for part in [*exec_cmd, "check"])
+    interval = max(1, int(interval_minutes))
+    args = [*exec_cmd, "check", "--scheduled-interval", str(interval)]
+    args_xml = "\n".join(f"        <string>{_xml_escape(part)}</string>" for part in args)
+    minutes_xml = "\n".join(f"        <dict><key>Minute</key><integer>{minute}</integer></dict>" for minute in range(60))
     stdout_log = _xml_escape(str(log_dir / "launchd.out.log"))
     stderr_log = _xml_escape(str(log_dir / "launchd.err.log"))
     home = Path.home()
@@ -120,10 +121,10 @@ def render_launchd_plist(
         "        <key>PATH</key>\n"
         f"        <string>{_xml_escape(path_env)}</string>\n"
         "    </dict>\n"
-        "    <key>RunAtLoad</key>\n"
-        "    <true/>\n"
-        "    <key>StartInterval</key>\n"
-        f"    <integer>{interval_secs}</integer>\n"
+        "    <key>StartCalendarInterval</key>\n"
+        "    <array>\n"
+        f"{minutes_xml}\n"
+        "    </array>\n"
         "    <key>StandardOutPath</key>\n"
         f"    <string>{stdout_log}</string>\n"
         "    <key>StandardErrorPath</key>\n"
@@ -135,9 +136,9 @@ def render_launchd_plist(
 
 def render_cron_line(exec_cmd: list[str], interval_minutes: int, log_path: Path) -> str:
     interval = max(1, int(interval_minutes))
-    schedule = f"*/{interval} * * * *" if interval < 60 else "0 * * * *"
-    cmd = shlex.join([*exec_cmd, "check"])
-    return f"{schedule} PATH=$HOME/.local/bin:$HOME/.gemini/bin:/usr/local/bin:/usr/bin:/bin {cmd} >> {shlex.quote(str(log_path))} 2>&1"
+    cmd = shlex.join([*exec_cmd, "check", "--scheduled-interval", str(interval)])
+    output = shlex.quote(str(log_path.with_suffix(".cron.log")))
+    return f"* * * * * PATH=$HOME/.local/bin:$HOME/.gemini/bin:/usr/local/bin:/usr/bin:/bin {cmd} >> {output} 2>&1"
 
 
 def _xml_escape(text: str) -> str:
@@ -176,8 +177,9 @@ def install_schedule(
         timer_file.write_text(timer_text, encoding="utf-8")
         subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
         subprocess.run(
-            ["systemctl", "--user", "enable", "--now", SYSTEMD_TIMER_NAME], check=True
+            ["systemctl", "--user", "enable", SYSTEMD_TIMER_NAME], check=True
         )
+        subprocess.run(["systemctl", "--user", "restart", SYSTEMD_TIMER_NAME], check=True)
         return {
             "backend": "systemd",
             "interval_minutes": interval_minutes,

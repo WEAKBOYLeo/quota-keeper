@@ -10,12 +10,14 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from quota_keeper.config import WINDOW_SECONDS
+from quota_keeper.config import WARMUP_POOLS, WINDOW_SECONDS
 from quota_keeper.models import WarmupResult
 
 TOKEN_LIMITS = {"5h": 50_000, "weekly": 100_000}
 # A request without a final measurement holds the entire weekly budget.
 UNKNOWN_REQUEST_TOKENS = TOKEN_LIMITS["weekly"]
+NEXT_REFRESH = "next"
+_REFRESH_KEYS = {f"{provider}:{pool}" for provider, pools in WARMUP_POOLS.items() for pool in pools}
 
 
 class RunLock:
@@ -61,7 +63,7 @@ class StateStore:
 
     @staticmethod
     def empty_state() -> dict[str, Any]:
-        return {"version": 1, "pools": {}, "windows": {}, "token_usage": []}
+        return {"version": 1, "pools": {}, "windows": {}, "token_usage": [], "refreshes": {}}
 
     def load(self, *, strict: bool = False) -> dict[str, Any]:
         try:
@@ -81,6 +83,20 @@ class StateStore:
                 values = data.setdefault(key, {})
                 if not isinstance(values, dict) or any(not isinstance(v, dict) for v in values.values()):
                     raise ValueError(f"invalid {key} state")
+            for key, window in data["windows"].items():
+                if "next_recheck_at" in window and (
+                    key.count(":") != 2
+                    or any(type(window.get(field)) is not int or window[field] <= 0
+                           for field in ("next_recheck_at", "warmup_requested_at"))
+                ):
+                    raise ValueError("invalid warm-up recheck state")
+            refreshes = data.setdefault("refreshes", {})
+            if not isinstance(refreshes, dict) or any(
+                key not in _REFRESH_KEYS
+                or (due_at != NEXT_REFRESH and (type(due_at) is not int or due_at <= 0))
+                for key, due_at in refreshes.items()
+            ):
+                raise ValueError("invalid scheduled refresh state")
             data["token_usage"] = entries
             return data
         except FileNotFoundError:

@@ -2,8 +2,10 @@
 # Default location: ~/.config/quota-keeper/config.toml
 
 [general]
-# Polling interval used by `quota-keeper watch` and `quota-keeper schedule install`.
+# Regular checks are aligned to this interval on the local clock.
 interval_minutes = 5
+# Check a window again at this interval after a warm-up request.
+recheck_interval_minutes = 2
 
 # Minimum seconds between successful warm-up triggers for the same provider/pool.
 # Prevents repeated triggers while server-side quota caches or rounded percentages settle.
@@ -25,7 +27,7 @@ full_weekly_tolerance_seconds = 300
 # Enable only if you accept per-request overrun risk with local budget accounting.
 allow_unbounded_warmups = false
 
-# Optional log file path; empty defaults to ~/.local/state/quota-keeper/quota-keeper.log
+# Optional JSON Lines log path; empty defaults to ~/.local/state/quota-keeper/checks.jsonl.
 log_file = ""
 
 [codex]
@@ -35,10 +37,8 @@ binary = ""
 query_timeout_seconds = 20
 warmup_enabled = true
 warmup_timeout_seconds = 90
-# Translation tier: low = 1,000, medium = 5,000, high = 20,000 target output tokens.
-warmup_tier = "low"
-# Optional model slug (e.g., "gpt-5.6-luna"); empty uses Codex default.
-model = ""
+# Codex model for warm-up requests. An empty value uses the quota-keeper default.
+model = "gpt-6-luna"
 # Rate-limit buckets to track (use ["*"] to track all returned limit IDs).
 limit_ids = ["codex"]
 extra_exec_args = []
@@ -71,8 +71,3 @@ weekly = true
 [antigravity.warmup_windows.3p]
 5h = true
 weekly = true
-
-[antigravity.warmup_tiers]
-# low = 1,000, medium = 5,000, high = 20,000 target output tokens.
-gemini = "low"
-3p = "low"

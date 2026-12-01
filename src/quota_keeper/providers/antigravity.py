@@ -27,6 +27,10 @@ from quota_keeper.models import PoolQuota, ProviderReport, WarmupResult, WindowS
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
 _MODEL_LINE_RE = re.compile(r"^([a-z0-9][a-z0-9._-]+)(?:\t|\s{2,})\S")
 _SENSITIVE_KEYS = frozenset({"email", "accountid", "account_id", "token", "access_token", "refresh_token"})
+_SSH_ENV_KEYS = ("SSH_CLIENT", "SSH_CONNECTION", "SSH_TTY")
+_LOGIN_PROMPT_RE = re.compile(
+    r"\b(?:not (?:signed|logged) in|please (?:sign|log) in|authentication required)\b", re.IGNORECASE,
+)
 
 _GEMINI_MODEL_PREFERENCES = (
     re.compile(r"^gemini-.*flash.*-low$"),
@@ -42,6 +46,11 @@ _THIRD_PARTY_MODEL_PREFERENCES = (
     re.compile(r"^gpt-oss-"),
     re.compile(r"^(?:claude-|gpt-)"),
 )
+
+
+class _SignInRequired(RuntimeError):
+    def __init__(self) -> None:
+        super().__init__("Antigravity CLI is not signed in. Run `agy` once interactively to authenticate.")
 
 
 def strip_ansi(text: str) -> str:
@@ -253,13 +262,33 @@ class AntigravityProvider:
     def __init__(self, config: AntigravityConfig, binary_override: str | None = None) -> None:
         self.config = config
         self.binary_override = binary_override
+        self._use_local_login = False
 
     def resolve_binary(self) -> str | None:
         if self.binary_override:
             return self.binary_override
         return find_binary("antigravity", self.config.binary)
 
-    def _capture_statusline_payload(self, binary: str) -> dict[str, Any]:
+    def _cli_env(self, *, local_login: bool = False) -> dict[str, str]:
+        env = os.environ.copy()
+        if local_login or self._use_local_login:
+            for name in _SSH_ENV_KEYS:
+                env.pop(name, None)
+        return env
+
+    def _query_statusline(self, binary: str) -> dict[str, Any]:
+        try:
+            return self._capture_statusline_payload(binary, self._cli_env())
+        except _SignInRequired:
+            if self._use_local_login or not any(os.environ.get(name) for name in _SSH_ENV_KEYS):
+                raise
+            # agy can select a different login in SSH. Keep using the local
+            # login for this provider only if the retry returns quota data.
+            payload = self._capture_statusline_payload(binary, self._cli_env(local_login=True))
+            self._use_local_login = True
+            return payload
+
+    def _capture_statusline_payload(self, binary: str, env: dict[str, str]) -> dict[str, Any]:
         with tempfile.TemporaryDirectory(prefix="qk-agy-") as td:
             os.chmod(td, 0o700)
             payload_path = os.path.join(td, "payload.json")
@@ -276,7 +305,6 @@ class AntigravityProvider:
             captured_chunks: list[bytes] = []
             try:
                 fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
-                env = os.environ.copy()
                 env["TERM"] = "xterm-256color"
                 proc = subprocess.Popen(
                     [binary, "--settings", settings_json],
@@ -305,6 +333,7 @@ class AntigravityProvider:
 
                     wait_time = 0.1 if found_at is not None else min(0.2, max(0.05, deadline - now_mono))
                     ready, _, _ = select.select([master_fd], [], [], wait_time)
+                    chunk = b""
                     if ready:
                         try:
                             chunk = os.read(master_fd, 65536)
@@ -320,8 +349,13 @@ class AntigravityProvider:
                             if len(captured_chunks) > 32:
                                 captured_chunks = captured_chunks[-16:]
 
-                    if found_at is None and os.path.exists(payload_path):
-                        found_at = time.monotonic()
+                    if found_at is None:
+                        if os.path.exists(payload_path):
+                            found_at = time.monotonic()
+                        elif chunk:
+                            tail = strip_ansi(b"".join(captured_chunks[-2:]).decode("utf-8", errors="replace"))
+                            if _LOGIN_PROMPT_RE.search(tail):
+                                raise _SignInRequired()
 
                 if os.path.exists(payload_path):
                     with open(payload_path, "r", encoding="utf-8") as f:
@@ -331,13 +365,11 @@ class AntigravityProvider:
 
                 pty_text = strip_ansi(b"".join(captured_chunks).decode("utf-8", errors="replace"))
                 lower = pty_text.lower()
-                if any(
+                if _LOGIN_PROMPT_RE.search(pty_text) or any(
                     cue in lower
                     for cue in ("sign in", "please log in", "authentication required", "authenticate")
                 ):
-                    raise RuntimeError(
-                        "Antigravity CLI is not signed in. Run `agy` once interactively to authenticate."
-                    )
+                    raise _SignInRequired()
                 snippet = " ".join(pty_text.split())[-240:]
                 if snippet:
                     raise TimeoutError(
@@ -380,7 +412,7 @@ class AntigravityProvider:
             )
 
         try:
-            payload = self._capture_statusline_payload(binary)
+            payload = self._query_statusline(binary)
             checked_at = int(time.time()) if now is None else now
             pools = parse_statusline_payload(payload, checked_at, self.config.pools)
             return ProviderReport(
@@ -406,6 +438,7 @@ class AntigravityProvider:
             raise RuntimeError("Antigravity CLI (`agy`) not found.")
         proc = subprocess.run(
             [binary, "models"],
+            env=self._cli_env(),
             capture_output=True,
             text=True,
             timeout=15,
@@ -429,6 +462,7 @@ class AntigravityProvider:
         try:
             proc = subprocess.run(
                 [binary, "conversations", "clean", "--yes", conversation_id],
+                env=self._cli_env(),
                 capture_output=True,
                 text=True,
                 timeout=15,
@@ -483,6 +517,7 @@ class AntigravityProvider:
                 proc = subprocess.run(
                     cmd,
                     cwd=td,
+                    env=self._cli_env(),
                     capture_output=True,
                     text=True,
                     timeout=self.config.warmup_timeout_seconds + 10,

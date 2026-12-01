@@ -17,9 +17,9 @@ Developer & agent guide for `quota-keeper`.
   - `list_models` / `resolve_model`: Parses `agy models` (handling `\r` spinner frames and ANSI escapes) and picks the lightest model matching the pool (`gemini` vs `3p`), never falling back to a Gemini model for `3p`.
   - `warmup`: Runs `agy -p <prompt> --output-format json --disable-slash-commands --model <slug>` in a temporary directory and optionally cleans up the conversation via `agy conversations clean --yes <id>`.
 - `state.py`: Non-blocking `fcntl.flock` `RunLock`, atomic `0600` JSON `StateStore`, per-pool cooldown and exponential failure backoff.
-- `runner.py`: Coordinates `status` (read-only) and `check` (locked, stateful, at most 1 warm-up per idle pool per run).
+- `runner.py`: Coordinates `status` (read-only), `check` (locked, stateful), and one-time pool warm-ups queued for scheduled checks.
 - `scheduler.py`: Generates and installs/uninstalls `systemd --user` timers (Linux), `launchd` plists (macOS), and `cron` lines.
-- `cli.py`: `argparse` CLI (`status`, `check`, `watch`, `init`, `doctor`, `schedule`).
+- `cli.py`: `argparse` CLI (`status`, `check`, `refresh`, `watch`, `init`, `config`, `doctor`, `schedule`).
 
 ## Development & Tests
 

@@ -96,6 +96,11 @@ class WarmupResult:
     target_output_tokens: int | None = None
     tokens_used: int | None = None
     token_usage: dict[str, int] | None = None
+    tier: str | None = None
+    target_input_tokens: int | None = None
+    target_windows: list[str] = field(default_factory=list)
+    retry: bool = False
+    requested_at: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

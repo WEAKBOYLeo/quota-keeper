@@ -10,17 +10,19 @@ from math import isfinite
 from pathlib import Path
 from typing import Any
 
-from quota_keeper.warmup import OUTPUT_TOKENS
-
 WINDOW_SECONDS = {"5h": 18_000, "weekly": 604_800}
+DEFAULT_CODEX_MODEL = "gpt-6-luna"
+WARMUP_POOLS = {"codex": ("codex",), "antigravity": ("gemini", "3p")}
 
 _CONFIG_TEMPLATE = """\
 # quota-keeper configuration file
 # Default location: ~/.config/quota-keeper/config.toml
 
 [general]
-# Polling interval used by `quota-keeper watch` and `quota-keeper schedule install`.
+# Regular checks are aligned to this interval on the local clock.
 interval_minutes = 5
+# Check a window again at this interval after a warm-up request.
+recheck_interval_minutes = 2
 
 # Minimum seconds between successful warm-up triggers for the same provider/pool.
 # Prevents repeated triggers while server-side quota caches or rounded percentages settle.
@@ -42,7 +44,7 @@ full_weekly_tolerance_seconds = 300
 # Enable only if you accept per-request overrun risk with local budget accounting.
 allow_unbounded_warmups = false
 
-# Optional log file path; empty defaults to ~/.local/state/quota-keeper/quota-keeper.log
+# Optional JSON Lines log path; empty defaults to ~/.local/state/quota-keeper/checks.jsonl.
 log_file = ""
 
 [codex]
@@ -52,10 +54,8 @@ binary = ""
 query_timeout_seconds = 20
 warmup_enabled = true
 warmup_timeout_seconds = 90
-# Translation tier: low = 1,000, medium = 5,000, high = 20,000 target output tokens.
-warmup_tier = "low"
-# Optional model slug (e.g., "gpt-5.6-luna"); empty uses Codex default.
-model = ""
+# Codex model for warm-up requests. An empty value uses the quota-keeper default.
+model = "{codex_model}"
 # Rate-limit buckets to track (use ["*"] to track all returned limit IDs).
 limit_ids = ["codex"]
 extra_exec_args = []
@@ -88,13 +88,10 @@ weekly = true
 [antigravity.warmup_windows.3p]
 5h = true
 weekly = true
-
-[antigravity.warmup_tiers]
-# low = 1,000, medium = 5,000, high = 20,000 target output tokens.
-gemini = "low"
-3p = "low"
 """
-DEFAULT_CONFIG_TOML = _CONFIG_TEMPLATE.format(codex_enabled="true", antigravity_enabled="true")
+DEFAULT_CONFIG_TOML = _CONFIG_TEMPLATE.format(
+    codex_enabled="true", antigravity_enabled="true", codex_model=DEFAULT_CODEX_MODEL,
+)
 
 
 @dataclass
@@ -108,6 +105,7 @@ class GeneralConfig:
     full_weekly_tolerance_seconds: int = 300
     allow_unbounded_warmups: bool = False
     log_file: str = ""
+    recheck_interval_minutes: int = 2
 
 
 @dataclass
@@ -117,11 +115,10 @@ class CodexConfig:
     query_timeout_seconds: int = 20
     warmup_enabled: bool = True
     warmup_timeout_seconds: int = 90
-    model: str = ""
+    model: str = DEFAULT_CODEX_MODEL
     limit_ids: list[str] = field(default_factory=lambda: ["codex"])
     extra_exec_args: list[str] = field(default_factory=list)
     warmup_windows: dict[str, bool] = field(default_factory=dict)
-    warmup_tier: str = "low"
 
 
 @dataclass
@@ -137,7 +134,6 @@ class AntigravityConfig:
         default_factory=lambda: {"gemini": "", "3p": ""}
     )
     warmup_windows: dict[str, dict[str, bool]] = field(default_factory=dict)
-    warmup_tiers: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -153,11 +149,6 @@ class AppConfig:
         else:
             overrides = self.antigravity.warmup_windows.get(pool, {})
         return {name: overrides.get(name, True) for name in WINDOW_SECONDS}
-
-    def pool_warmup_tier(self, provider: str, pool: str) -> str:
-        if provider == "codex":
-            return self.codex.warmup_tier
-        return self.antigravity.warmup_tiers.get(pool, "low")
 
 
 def get_config_path(override: str | Path | None = None) -> Path:
@@ -192,7 +183,7 @@ def get_log_path(cfg: AppConfig, state_path: Path) -> Path:
         return Path(env_val).expanduser()
     if cfg.general.log_file:
         return Path(cfg.general.log_file).expanduser()
-    return state_path.parent / "quota-keeper.log"
+    return state_path.parent / "checks.jsonl"
 
 
 def _is_executable_file(path: Path) -> bool:
@@ -276,6 +267,7 @@ def _coerce_general(raw: dict[str, Any]) -> GeneralConfig:
         raise ValueError("general.allow_unbounded_warmups must be a boolean")
     return GeneralConfig(
         interval_minutes=max(1, int(raw.get("interval_minutes", defaults.interval_minutes))),
+        recheck_interval_minutes=max(1, int(raw.get("recheck_interval_minutes", defaults.recheck_interval_minutes))),
         cooldown_seconds=max(0, int(raw.get("cooldown_seconds", defaults.cooldown_seconds))),
         failure_backoff_base_seconds=max(
             1, int(raw.get("failure_backoff_base_seconds", defaults.failure_backoff_base_seconds))
@@ -307,9 +299,6 @@ def _coerce_codex(raw: dict[str, Any]) -> CodexConfig:
     defaults = CodexConfig()
     limit_ids = raw.get("limit_ids", defaults.limit_ids)
     extra_args = raw.get("extra_exec_args", defaults.extra_exec_args)
-    tier = raw.get("warmup_tier", defaults.warmup_tier)
-    if not isinstance(tier, str) or tier not in OUTPUT_TOKENS:
-        raise ValueError("codex.warmup_tier must be low, medium or high")
     return CodexConfig(
         enabled=bool(raw.get("enabled", defaults.enabled)),
         binary=str(raw.get("binary", defaults.binary)),
@@ -320,13 +309,12 @@ def _coerce_codex(raw: dict[str, Any]) -> CodexConfig:
         warmup_timeout_seconds=max(
             1, int(raw.get("warmup_timeout_seconds", defaults.warmup_timeout_seconds))
         ),
-        model=str(raw.get("model", defaults.model)),
+        model=str(raw.get("model", defaults.model)).strip() or defaults.model,
         limit_ids=[str(x) for x in limit_ids] if isinstance(limit_ids, list) else defaults.limit_ids,
         extra_exec_args=(
             [str(x) for x in extra_args] if isinstance(extra_args, list) else defaults.extra_exec_args
         ),
         warmup_windows=_window_switches(raw.get("warmup_windows", {}), "codex.warmup_windows"),
-        warmup_tier=tier,
     )
 
 
@@ -341,12 +329,6 @@ def _coerce_antigravity(raw: dict[str, Any]) -> AntigravityConfig:
     windows = raw.get("warmup_windows", {})
     if not isinstance(windows, dict) or windows.keys() - {"gemini", "3p"}:
         raise ValueError("antigravity.warmup_windows must contain only gemini and 3p tables")
-    tiers = raw.get("warmup_tiers", {})
-    if not isinstance(tiers, dict) or any(
-        k not in {"gemini", "3p"} or not isinstance(v, str) or v not in OUTPUT_TOKENS
-        for k, v in tiers.items()
-    ):
-        raise ValueError("antigravity.warmup_tiers must specify low, medium or high for gemini or 3p")
     return AntigravityConfig(
         enabled=bool(raw.get("enabled", defaults.enabled)),
         binary=str(raw.get("binary", defaults.binary)),
@@ -364,7 +346,6 @@ def _coerce_antigravity(raw: dict[str, Any]) -> AntigravityConfig:
             pool: _window_switches(switches, f"antigravity.warmup_windows.{pool}")
             for pool, switches in windows.items()
         },
-        warmup_tiers=tiers,
     )
 
 
@@ -399,6 +380,7 @@ def write_default_config(
         content = _CONFIG_TEMPLATE.format(
             codex_enabled="true" if provider == "codex" else "false",
             antigravity_enabled="true" if provider == "antigravity" else "false",
+            codex_model=DEFAULT_CODEX_MODEL,
         )
     target.parent.mkdir(parents=True, exist_ok=True)
     with target.open("w" if force else "x", encoding="utf-8") as f:

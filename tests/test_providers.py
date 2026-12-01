@@ -47,13 +47,11 @@ class ConfigDiscoveryTests(unittest.TestCase):
             cfg_path.write_text(
                 '[general]\ninterval_minutes = 10\ncooldown_seconds = 1200\n'
                 'allow_unbounded_warmups = true\n'
-                '[codex]\nwarmup_tier = "medium"\n'
                 '[codex.warmup_windows]\n5h = false\nweekly = true\n'
                 '[antigravity]\npools = ["gemini"]\n'
                 '[antigravity.pool_models]\ngemini = "gemini-3.8-flash-low"\n'
                 '[antigravity.warmup_windows.gemini]\n5h = true\nweekly = false\n'
-                '[antigravity.warmup_windows.3p]\n5h = false\nweekly = true\n'
-                '[antigravity.warmup_tiers]\ngemini = "high"\n3p = "medium"\n',
+                '[antigravity.warmup_windows.3p]\n5h = false\nweekly = true\n',
                 encoding="utf-8",
             )
             cfg = load_config(cfg_path, require_exists=True)
@@ -62,12 +60,10 @@ class ConfigDiscoveryTests(unittest.TestCase):
             self.assertEqual(cfg.antigravity.pools, ["gemini"])
             self.assertEqual(cfg.antigravity.pool_models["gemini"], "gemini-3.8-flash-low")
             self.assertTrue(cfg.general.allow_unbounded_warmups)
-            self.assertEqual(cfg.codex.warmup_tier, "medium")
             self.assertEqual(cfg.codex.warmup_windows, {"5h": False, "weekly": True})
             self.assertEqual(cfg.antigravity.warmup_windows, {
                 "gemini": {"5h": True, "weekly": False}, "3p": {"5h": False, "weekly": True},
             })
-            self.assertEqual(cfg.antigravity.warmup_tiers, {"gemini": "high", "3p": "medium"})
 
 
 class CodexProviderTests(unittest.TestCase):
@@ -138,7 +134,7 @@ if sys.argv[1:3] == ["app-server", "--listen"]:
             self.assertEqual(report.raw["accountId"], "<redacted>")
 
     def test_codex_warmup_invokes_ephemeral_readonly_exec(self) -> None:
-        provider = CodexProvider(CodexConfig(model="gpt-5.6-luna"), binary_override="/usr/bin/codex")
+        provider = CodexProvider(CodexConfig(), binary_override="/usr/bin/codex")
         event = {"type": "turn.completed", "usage": {
             "input_tokens": 9000, "cached_input_tokens": 8000, "output_tokens": 100,
             "reasoning_output_tokens": 50,
@@ -149,11 +145,12 @@ if sys.argv[1:3] == ["app-server", "--listen"]:
         self.assertTrue(res.ok)
         self.assertTrue(res.triggered)
         self.assertEqual(res.tokens_used, 9100)
+        self.assertEqual(res.token_usage, event["usage"])
         cmd = run_mock.call_args.args[0]
         self.assertIn("--ephemeral", cmd)
         self.assertIn("--skip-git-repo-check", cmd)
         self.assertIn("read-only", cmd)
-        self.assertIn("gpt-5.6-luna", cmd)
+        self.assertEqual(cmd[cmd.index("-m") + 1], "gpt-6-luna")
 
 
 class AntigravityProviderTests(unittest.TestCase):
@@ -267,6 +264,34 @@ time.sleep(2)
             report2 = provider2.query(now=1800000000)
             self.assertFalse(report2.ok)
             self.assertIn("not signed in", report2.error)
+
+    def test_antigravity_ssh_query_reuses_working_login_for_model_list(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fake_agy = _write_executable(
+                Path(td) / "agy",
+                f"""#!{sys.executable}
+import json, os, subprocess, sys
+ssh_keys = ("SSH_CLIENT", "SSH_CONNECTION", "SSH_TTY")
+in_ssh = any(os.environ.get(key) for key in ssh_keys)
+if in_ssh != (os.environ["TEST_SSH_LOGIN"] == "available"):
+    print("You are not signed in. Use the login menu to continue.")
+    sys.exit(1)
+if sys.argv[1:] == ["models"]:
+    print("gemini-3.8-flash-low  Gemini Flash")
+    sys.exit(0)
+settings = json.loads(sys.argv[2])
+quota = {{"gemini-5h": {{"remaining_fraction": 1, "reset_time": "1970-01-01T00:00:00Z"}}}}
+subprocess.run(settings["statusLine"]["command"], shell=True, input=json.dumps({{"quota": quota}}), text=True, check=True)
+""",
+            )
+            env = {key: "test" for key in ("SSH_CLIENT", "SSH_CONNECTION", "SSH_TTY")}
+            for ssh_login in ("available", "unavailable"):
+                with self.subTest(ssh_login=ssh_login), mock.patch.dict(os.environ, {**env, "TEST_SSH_LOGIN": ssh_login}):
+                    provider = AntigravityProvider(AntigravityConfig(query_timeout_seconds=3), binary_override=fake_agy)
+                    report = provider.query(now=1_800_000_000)
+                    self.assertTrue(report.ok, report.error)
+                    self.assertEqual([pool.pool for pool in report.pools], ["gemini"])
+                    self.assertEqual(provider.list_models(), ["gemini-3.8-flash-low"])
 
     def test_antigravity_warmup_and_cleanup(self) -> None:
         cfg = AntigravityConfig(pool_models={"gemini": "gemini-3.8-flash-low", "3p": "claude-sonnet-5-5-low"})

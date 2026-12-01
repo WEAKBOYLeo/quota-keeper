@@ -333,7 +333,7 @@ class CodexProvider:
         duration = round(time.monotonic() - t0, 2)
         events = _exec_events(proc.stdout)
         completed = [event for event in events if event.get("type") == "turn.completed"]
-        tokens_used = _exec_tokens(completed) if proc.returncode == 0 else None
+        usage = _exec_token_usage(completed) if proc.returncode == 0 else None
         if proc.returncode == 0 and completed:
             return WarmupResult(
                 provider=self.name,
@@ -343,7 +343,9 @@ class CodexProvider:
                 model=model_label or "default",
                 duration_seconds=duration,
                 detail="codex exec completed",
-                tokens_used=tokens_used,
+                # Cached input and reasoning output are already included in these counts.
+                tokens_used=(usage["input_tokens"] + usage["output_tokens"] or None) if usage else None,
+                token_usage=usage,
             )
 
         err_msg = _extract_exec_error(events, proc.stderr, proc.returncode)
@@ -370,18 +372,24 @@ def _exec_events(stdout: str) -> list[dict[str, Any]]:
     return events
 
 
-def _exec_tokens(completed: list[dict[str, Any]]) -> int | None:
-    total = 0
+def _exec_token_usage(completed: list[dict[str, Any]]) -> dict[str, int] | None:
+    required = ("input_tokens", "output_tokens")
+    optional = ("cached_input_tokens", "reasoning_output_tokens")
+    totals = dict.fromkeys((*required, *optional), 0)
+    missing: set[str] = set()
     for event in completed:
         usage = event.get("usage")
         if not isinstance(usage, dict):
             return None
-        counts = [usage.get(k) for k in ("input_tokens", "output_tokens")]
-        if any(type(count) is not int or count < 0 for count in counts):
-            return None
-        # Cached input and reasoning output are already included in these counts.
-        total += sum(counts)
-    return total or None
+        for key in totals:
+            count = usage.get(key)
+            if type(count) is int and count >= 0:
+                totals[key] += count
+            elif key in required:
+                return None
+            else:
+                missing.add(key)
+    return {key: count for key, count in totals.items() if key not in missing} if completed else None
 
 
 def _extract_exec_error(events: list[dict[str, Any]], stderr: str, returncode: int) -> str:
