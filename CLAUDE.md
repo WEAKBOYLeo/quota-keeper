@@ -8,7 +8,7 @@ Developer & agent guide for `quota-keeper`.
 
 - `models.py`: Dataclasses (`WindowStatus`, `PoolQuota`, `ProviderReport`, `WarmupResult`, `RunSummary`).
 - `config.py`: XDG paths (`~/.config/quota-keeper/config.toml`, `~/.local/state/quota-keeper/state.json`), TOML parsing via `tomllib`, and binary auto-discovery (`find_binary`).
-- `detector.py`: Pure `evaluate_window_idle` logic determining whether a window is full and its reset timer has not started yet (unset, epoch `0`, expired, or rolling full-window countdown unless pinned across polls).
+- `detector.py`: Determines warm-up eligibility. Gemini's 5-hour window uses an exact 100% balance and the saved attempt marker. Other windows use reset-time detection with consecutive observations for rolling full-window countdowns.
 - `providers/codex.py`:
   - `query`: Spawns `codex app-server --listen stdio://`, sends `initialize` + `initialized` + `account/rateLimits/read` JSON-RPC 2.0 requests, parses `rateLimitsByLimitId` / `rateLimits`, redacts `accountId`.
   - `warmup`: Runs `codex exec --ephemeral --skip-git-repo-check -s read-only -C <tmpdir> --json` in an isolated temporary directory.

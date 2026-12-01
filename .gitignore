@@ -14,6 +14,8 @@ venv/
 
 # Local user runtime / secrets (never commit)
 state.json
+checks.jsonl
+config.toml
 run.lock
 *.log
 .env

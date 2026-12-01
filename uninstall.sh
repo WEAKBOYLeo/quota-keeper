@@ -1,26 +1,39 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-BIN_PATH="$(command -v quota-keeper || true)"
-if [[ -z "$BIN_PATH" && -x "$HOME/.local/bin/quota-keeper" ]]; then
-  BIN_PATH="$HOME/.local/bin/quota-keeper"
-fi
-
-if [[ -n "$BIN_PATH" ]]; then
-  "$BIN_PATH" schedule uninstall || true
-fi
+UV_BIN=""
+PIPX_BIN=""
 
 if command -v uv >/dev/null 2>&1; then
-  uv tool uninstall quota-keeper >/dev/null 2>&1 || true
+  UV_TOOLS="$(uv tool list)"
+  if [[ "$UV_TOOLS" =~ (^|$'\n')quota-keeper[[:blank:]] ]]; then
+    UV_BIN="$(uv tool dir --bin)/quota-keeper"
+  fi
 fi
 
 if command -v pipx >/dev/null 2>&1; then
-  pipx uninstall quota-keeper >/dev/null 2>&1 || true
+  PIPX_TOOLS="$(pipx list --short)"
+  if [[ "$PIPX_TOOLS" =~ (^|$'\n')(package[[:blank:]])?quota-keeper[[:blank:]] ]]; then
+    PIPX_BIN="$(pipx environment --value PIPX_BIN_DIR)/quota-keeper"
+  fi
 fi
 
-if command -v python3 >/dev/null 2>&1; then
-  python3 -m pip uninstall -y quota-keeper >/dev/null 2>&1 || true
+BIN_PATH="${UV_BIN:-$PIPX_BIN}"
+if [[ -z "$BIN_PATH" ]]; then
+  echo "No uv or pipx installation found. For other installations, use the original installer."
+  exit 0
+fi
+if [[ ! -x "$BIN_PATH" ]]; then
+  echo "Could not run $BIN_PATH to remove the background schedule." >&2
+  exit 1
 fi
 
-echo "quota-keeper scheduler and CLI removed."
-echo "User config (~/.config/quota-keeper) and state (~/.local/state/quota-keeper) were preserved."
+"$BIN_PATH" schedule uninstall
+if [[ -n "$UV_BIN" ]]; then
+  uv tool uninstall quota-keeper
+fi
+if [[ -n "$PIPX_BIN" ]]; then
+  pipx uninstall quota-keeper
+fi
+
+echo "Configuration and history were preserved. Remove any manually added cron entry separately."

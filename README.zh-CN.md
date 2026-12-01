@@ -3,112 +3,111 @@
 **简体中文** · [English](README.md)
 
 [![CI](https://github.com/WEAKBOYLeo/quota-keeper/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/WEAKBOYLeo/quota-keeper/actions/workflows/ci.yml)
+[![MIT 许可证](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
-在终端查看 **OpenAI Codex** 和 **Google Antigravity** 的 5 小时额度、周额度和重置时间。查询额度不消耗模型 Token。也可以为满额闲置的窗口配置预热，请求启动重置计时。
+在终端查看 **OpenAI Codex** 和 **Google Antigravity** 的剩余额度与重置时间。
 
-| 额度池 | 5 小时开关 | 周额度开关 | 预热任务 |
-| --- | --- | --- | --- |
-| Codex | `5h` | `weekly` | `standard` |
-| Antigravity Gemini | `5h` | `weekly` | `standard` |
-| Antigravity 第三方模型（`3p`） | `5h` | `weekly` | `standard` |
-
-> [!IMPORTANT]
-> 默认开启严格模式。当前两个服务的命令行工具无法为单次请求设定总 Token 硬上限，因此严格模式会拦住预热请求。额度查询和后台定时检查可以照常使用。
+- 跟踪 Codex、Antigravity Gemini 和第三方模型（`3p`）的 5 小时额度与周额度。
+- 用 `status` 查询额度。需要在脚本中使用结果时，加上 `--json`。
+- 可选发出一条简短的预热请求来启动额度窗口，支持自动触发或预约一次。
 
 ## 快速上手
 
-适用于 Linux 和 macOS，需要 Python 3.11+。先登录至少一个服务（`codex login` 或 `agy`），再用 `uv` 安装：
+需要 Linux 或 macOS、Python 3.11+、Git、[uv](https://docs.astral.sh/uv/getting-started/installation/)，以及至少一个已登录的服务。安装 [Codex CLI](https://github.com/openai/codex#quickstart) 后运行 `codex login`，或安装 [Antigravity CLI](https://antigravity.google/docs/getting-started?tab=cli) 后运行 `agy` 并按提示登录。
+
+从 GitHub 的默认分支安装，并确认命令可用：
 
 ```sh
 uv tool install git+https://github.com/WEAKBOYLeo/quota-keeper.git
-quota-keeper init
-quota-keeper config
+quota-keeper --version
+```
+
+按所用服务初始化配置，再查询额度：
+
+```sh
+quota-keeper init --provider codex
 quota-keeper status
 ```
 
-只使用一个服务时，把初始化命令换成 `quota-keeper init --provider codex` 或 `quota-keeper init --provider antigravity`。已有配置时，直接编辑 `quota-keeper config` 显示的文件。临时只查一个服务可用 `quota-keeper status --provider codex` 或 `quota-keeper status --provider antigravity`。
+要查询 Gemini 和 `3p`，初始化时用 `--provider antigravity`。同时使用两个服务时，直接运行 `quota-keeper init`。已有配置时，可用 `quota-keeper config` 找到配置文件并编辑。若终端找不到安装后的命令，运行 `uv tool update-shell` 后打开新终端。
 
-<details>
-<summary>其他安装方式和更新命令</summary>
+示例输出：
 
-- 克隆仓库后，可运行 `./install.sh`、`uv tool install .` 或 `pipx install .`。
-- 从 GitHub 安装的版本可用 `uv tool install --upgrade --force git+https://github.com/WEAKBOYLeo/quota-keeper.git` 更新。
-- 安装后找不到命令时，运行 `uv tool update-shell` 并重开终端。
+```text
+PROVIDER  POOL   WINDOW  REMAINING  RESETS AT                        STATE
+--------  -----  ------  ---------  -------------------------------  ------
+codex     codex  5h      82.50%     2026-11-01 12:30 (in 2h 15m)     ACTIVE
+codex     codex  weekly  64.25%     2026-11-04 16:00 (in 3d 5h 45m)  ACTIVE
+```
 
-</details>
+`status` 不向模型发送消息。默认配置会拦住所有预热请求，安装后台定时任务后也是如此。
 
-## 配置自动预热
+## 可选的预热功能
 
-编辑 `~/.config/quota-keeper/config.toml` 中的对应段落。自定义路径以 `quota-keeper config` 显示的结果为准。[完整配置示例](config.example.toml)
+预热会通过服务的命令行工具发送一条简短的翻译任务，消耗模型额度。要启用预热，打开 `quota-keeper config` 显示的配置文件，在现有的 `[general]` 段中设定 `allow_unbounded_warmups = true`。服务的命令行工具无法限制单次请求的总 Token 数。quota-keeper 为每个额度池检查两条滚动预算：最近 5 小时 50,000 Token，最近 7 天 100,000 Token。实际用量包括服务附带的上下文，可能超出估算。无法确认用量的请求会占用该池的周预算。
+
+每个额度池有独立的 `5h` 和 `weekly` 自动预热开关。例如，让 Gemini 只有周额度窗口可以自动触发预热：
 
 ```toml
-[codex.warmup_windows]
-5h = true
-weekly = true
-
 [antigravity.warmup_windows.gemini]
-5h = true
-weekly = true
-
-[antigravity.warmup_windows.3p]
-5h = true
+5h = false
 weekly = true
 ```
 
-设为 `false` 可关闭该窗口单独触发预热的能力。它仍可查询，也可能受同池另一个窗口触发的请求影响。三个额度池统一使用固定的 `standard` 任务，沿用原 `test` 档的三条英文公交公告，翻译为简体中文。提示词约 100 Token，译文目标约 100 Token。客户端附加的上下文也会计入实际输入，按客户端报告的用量记账。旧配置文件可以继续使用，并可删去 `warmup_tier` 和 `warmup_tiers`。
+一次请求可能同时影响同池的两个窗口。Gemini 的 5 小时额度达到实际 100% 时可触发一次。后续需先读到额度低于 100%，再恢复满额，才能再次触发。其他窗口按重置时间判断，并可能在复查时重试。[完整配置示例](config.example.toml)列出了所有额度池、模型和时间设置。
 
-Gemini 的 5 小时窗口在 Antigravity 报告额度恰好为 100% 时满足预热条件。发出一次请求后，需先读到低于 100%，再读到恢复 100%，才会重新满足条件。其他窗口按重置时间判断，也可以在复查时重试。
+### 后台定时运行
 
-如果能接受单次请求超出估算，在 `[general]` 中设置 `allow_unbounded_warmups = true`。每个额度池独立计算**最近 5 小时 50,000 Token** 和**最近 7 天 100,000 Token** 两条滚动预算。输出目标控制译文长度，预算则按整次请求预估并在结束后根据报告记账，计入输入、输出以及 Antigravity 报告的缓存读取和思考。请求中断或缺少用量报告时，锁住该额度池的整周预算。旧版无法归属到具体额度池的记录在到期前计入每个池。
-
-先演练，再启动定时检查：
+先预览哪些额度会触发，再安装定时任务：
 
 ```sh
-quota-keeper config
 quota-keeper check --dry-run
 quota-keeper schedule install
 quota-keeper schedule status
 ```
 
-常规检查默认在本地时间每小时的 `:00`、`:05`、`:10` 等时刻运行。对于按重置时间判断的窗口，预热后等待 `recheck_interval_minutes`（默认 2 分钟），再在下一个分钟刻度复查。确认窗口仍闲置且预算充足时重发任务，确认计时后恢复常规频率。查询失败或结果待确认时只继续观察。Linux 使用 systemd 用户定时器，macOS 使用 launchd，也支持 cron。升级已有安装时重新运行 `quota-keeper schedule install` 应用新日程。运行 `quota-keeper schedule uninstall` 可停止并移除任务。
+Linux 自动安装 systemd 用户定时器，macOS 自动安装 launchd 后台任务。使用 cron 时，运行 `quota-keeper schedule print --backend cron`，将生成的条目添加到用户 crontab。常规检查默认每 5 分钟运行一次。
 
-## 预约一次预热
+### 预约一次预热
+
+预约由已启用的后台任务执行。预约命令和后台任务需要使用同一套配置和状态文件。
 
 ```sh
 quota-keeper refresh --provider codex --hours 2
-quota-keeper refresh --provider antigravity --pool gemini --hours 1.5
 quota-keeper refresh next --provider antigravity --pool 3p
 ```
 
-`--hours` 到点后在下一轮分钟检查中尝试一次，即使该池正在计时。`next` 等待后台检查确认该池的 5 小时窗口已满额且闲置，再尝试一次。Gemini 按满额规则执行，额度达到 100% 且这一轮尚未预热时即可触发。窗口已满足条件时，可以在下次常规检查时执行。同一额度池的新预约会替换原预约。
+`--hours` 支持小数，到点后尝试一次。`next` 等待下一次符合条件的 5 小时窗口，Gemini 仍按 100% 余额判断。同一额度池的新预约会替换旧预约。两种预约都可在自动预热开关关闭时执行，也不会改动开关。服务级预热设置、冷却时间、额度和 Token 预算仍然生效。
 
-两种预约都独立于 5 小时和周额度的自动预热开关，也不会修改这些开关。一次请求可能同时影响同池的两个窗口。服务级的预热开关、额度、用量预算和冷却规则仍然生效，预约也需要开启 `allow_unbounded_warmups`。结果可在检查日志的 `refresh_finished` 记录中查看。如果通过 `--config` 或 `--state` 指定了路径，预约与后台检查应使用同一组路径。
+## 从源码安装、更新与卸载
 
-Codex 默认用 `gpt-6-luna` 执行自动和单次预热。可通过 `[codex]` 下的 `model` 指定其他模型。
+克隆仓库后，运行 `./install.sh`、`uv tool install .` 或 `pipx install .`。安装脚本会选择 uv 或 pipx，将工具装在独立环境中。运行 `./install.sh --help` 可查看后台定时和可编辑安装选项。
 
-### 检查日志
+用 uv 从 GitHub 安装后，可运行 `uv tool upgrade quota-keeper` 更新。如果已经配置后台任务，再运行一次 `quota-keeper schedule install` 应用新的定时规则。
 
-默认写入 `~/.local/state/quota-keeper/checks.jsonl`，实际路径可用 `quota-keeper config` 查看。每轮记录检查时间、各窗口额度和重置时间、发出的请求或跳过原因。`warmups` 里有目标输入、输出和实际用量，`rechecks` 里有仍闲置、待确认或开始倒计时的结果。`warmup_requested_at` 对应请求的 `requested_at`，可据此对照用量和启动结果。日志保留额度和用量数据，不保存提示词或回复。
+卸载时先停止定时任务，再用安装时的工具卸载命令：
 
-## 常用命令
+```sh
+quota-keeper schedule uninstall
+uv tool uninstall quota-keeper
+```
+
+用 pipx 安装时，第二条改为 `pipx uninstall quota-keeper`。如果手动添加了 cron 条目，请先从用户 crontab 删除那一行。卸载会保留配置和历史记录。
+
+## 常用命令与排查
 
 | 命令 | 用途 |
 | --- | --- |
-| `quota-keeper config [--json]` | 离线查看配置路径、六个开关、标准预热任务和 Token 策略。 |
-| `quota-keeper status [--provider ...] [--pool ...] [--json]` | 查询额度余额、重置时间和计时状态。 |
-| `quota-keeper check --dry-run` | 演练预热并查看跳过原因。 |
-| `quota-keeper check` | 检查额度，按配置发起符合条件的预热。 |
-| `quota-keeper watch --dry-run` | 在前台连续演练。 |
-| `quota-keeper doctor` | 检查命令路径、登录状态、模型选择和后台任务。 |
-| `quota-keeper schedule print` | 预览生成的定时任务配置。 |
+| `quota-keeper status --provider antigravity --pool gemini` | 只查询指定额度池。加 `--json` 可输出 JSON。 |
+| `quota-keeper config` | 查看配置、状态和日志路径，以及当前设置。 |
+| `quota-keeper check --dry-run` | 预览预热，并查看跳过原因。 |
+| `quota-keeper watch --dry-run` | 在前台预览多轮检查。 |
+| `quota-keeper doctor` | 排查命令行工具、登录、模型选择和定时任务。 |
 
-可用 `--config <路径>`、`--state <路径>` 指定文件。手动运行和后台任务应使用同一个状态文件，才能共享预热记录和 Token 预算。默认状态目录为 `~/.local/state/quota-keeper/`。
+默认日志是 `~/.local/state/quota-keeper/checks.jsonl`，记录额度、预热尝试和跳过原因。预约结果可查看 `refresh_finished` 事件。实际使用的路径以 `quota-keeper config` 为准。
 
-## 常见问题
+## 参与开发
 
-- **提示严格模式拦住了预热。** 用 `quota-keeper config` 查看当前策略。严格模式下仍可查询额度。
-- **额度显示 100%，但没发起预热。** Gemini 的 5 小时窗口显示 `ATTEMPTED (FULL)` 时，表示这一轮满额已发出过请求。其他窗口的倒计时接近完整时长时，可能需要连续观察两次。查看日志里的跳过原因和复查结果。`--force` 只跳过冷却和失败退避。
-- **找不到命令或登录失败。** 运行 `quota-keeper doctor` 检查。自动检测失败时，可在 `[codex]` 或 `[antigravity]` 中设置 `binary = "/path/to/cli"`。
-- **想指定 Antigravity 模型。** 先运行 `agy models` 查看名称，再在 `[antigravity.pool_models]` 中为对应池设置模型。
+克隆后可运行 `python3 -m unittest discover -s tests -v`。测试使用模拟数据，无需登录服务。报告问题时，请在 [GitHub Issues](https://github.com/WEAKBOYLeo/quota-keeper/issues) 中附上命令、版本和脱敏后的错误信息。
 
-[MIT 许可证](LICENSE)
+项目采用 [MIT 许可证](LICENSE)。

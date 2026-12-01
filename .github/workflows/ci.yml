@@ -8,10 +8,14 @@ on:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     strategy:
       matrix:
-        python-version: ["3.11", "3.12", "3.13"]
+        os: [ubuntu-latest]
+        python-version: ["3.11", "3.12", "3.13", "3.14"]
+        include:
+          - os: macos-latest
+            python-version: "3.13"
 
     steps:
       - uses: actions/checkout@v4
@@ -26,3 +30,12 @@ jobs:
         run: |
           python -m pip install --upgrade build
           python -m build
+      - name: Check the installed wheel
+        run: |
+          python -m venv "$RUNNER_TEMP/quota-keeper-venv"
+          bin_dir="$RUNNER_TEMP/quota-keeper-venv/bin"
+          "$bin_dir/pip" install --no-deps dist/*.whl
+          "$bin_dir/quota-keeper" --version
+          config="$RUNNER_TEMP/quota-keeper.toml"
+          "$bin_dir/quota-keeper" init --provider codex --config "$config"
+          "$bin_dir/quota-keeper" config --config "$config" --json
