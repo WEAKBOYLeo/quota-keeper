@@ -333,7 +333,6 @@ class AntigravityProvider:
 
                     wait_time = 0.1 if found_at is not None else min(0.2, max(0.05, deadline - now_mono))
                     ready, _, _ = select.select([master_fd], [], [], wait_time)
-                    chunk = b""
                     if ready:
                         try:
                             chunk = os.read(master_fd, 65536)
@@ -349,13 +348,8 @@ class AntigravityProvider:
                             if len(captured_chunks) > 32:
                                 captured_chunks = captured_chunks[-16:]
 
-                    if found_at is None:
-                        if os.path.exists(payload_path):
-                            found_at = time.monotonic()
-                        elif chunk:
-                            tail = strip_ansi(b"".join(captured_chunks[-2:]).decode("utf-8", errors="replace"))
-                            if _LOGIN_PROMPT_RE.search(tail):
-                                raise _SignInRequired()
+                    if found_at is None and os.path.exists(payload_path):
+                        found_at = time.monotonic()
 
                 if os.path.exists(payload_path):
                     with open(payload_path, "r", encoding="utf-8") as f:
@@ -363,6 +357,8 @@ class AntigravityProvider:
                     if isinstance(data, dict):
                         return data
 
+                # agy can print a sign-in prompt during startup and still return quota.
+                # Interpret the prompt only after the process exits or the deadline passes.
                 pty_text = strip_ansi(b"".join(captured_chunks).decode("utf-8", errors="replace"))
                 lower = pty_text.lower()
                 if _LOGIN_PROMPT_RE.search(pty_text) or any(

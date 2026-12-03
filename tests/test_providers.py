@@ -236,6 +236,8 @@ import json, subprocess, sys, time
 args = sys.argv[1:]
 settings = json.loads(args[args.index("--settings") + 1])
 cmd = settings["statusLine"]["command"]
+print("You are currently not signed in.", flush=True)
+time.sleep(0.2)
 payload = {{
     "email": "user@example.com",
     "plan_tier": "Pro",
